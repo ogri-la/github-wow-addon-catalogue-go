@@ -1697,49 +1697,70 @@ func Test_game_flavors_from_toc_files(t *testing.T) {
 	assert.ElementsMatch(t, expected, actual)
 }
 
-func Test_game_flavors_from_toc_files__zero_interface(t *testing.T) {
-	// Questie's `Questie.toc` is a fallback for unsupported clients with an
-	// interface version of zero. it supports no flavor and is not invalid.
-	given := map[string][]byte{
-		"Questie/Questie.toc":       []byte("## Interface: 00000\n## Title: Questie game client not supported\n"),
-		"Questie/Questie_Mists.toc": []byte("## Interface: 50500\n"),
-	}
-	expected := []Flavor{MistsFlavor}
-	actual, err := game_flavors_from_toc_files("https://example.org/Questie.zip", given)
-	require.NoError(t, err)
-	assert.Equal(t, expected, actual)
-
-	// a zero interface alone supports nothing.
-	actual, err = game_flavors_from_toc_files("https://example.org/Foo.zip", map[string][]byte{"Foo/Foo.toc": []byte("## Interface: 0\n")})
-	require.NoError(t, err)
-	assert.Empty(t, actual)
-}
-
-func Test_game_flavors_from_toc_files__no_toc_files(t *testing.T) {
-	actual, err := game_flavors_from_toc_files("https://example.org/App.zip", map[string][]byte{})
-	require.NoError(t, err)
-	assert.Empty(t, actual)
-}
-
 func Test_game_flavors_from_toc_files__invalid(t *testing.T) {
 	// a missing or invalid interface version is bad data the addon's author
 	// must fix. values observed in the wild:
 	cases := []string{
 		"## Title: Gladdy\n",                 // no interface
+		"## Interface: 0\n",                  // out of range
+		"## Interface: 00000\n",              // out of range
 		"## Interface: 113\n",                // out of range
 		"## Interface: 50500 50501\n",        // not comma separated
 		"## Interface: 110107 50500 11507\n", // not comma separated
 		"## Interface: 110107, banana, 11507\n",
 	}
 	for _, contents := range cases {
-		given := map[string][]byte{
-			"Foo/Foo_Mainline.toc": []byte("## Interface: 110107\n"),
-			"Foo/Foo.toc":          []byte(contents),
-		}
+		given := map[string][]byte{"Foo/Foo.toc": []byte(contents)}
 		actual, err := game_flavors_from_toc_files("https://example.org/Foo.zip", given)
 		assert.ErrorIs(t, err, ErrInvalidTocFile, "%q", contents)
 		assert.Empty(t, actual, "%q", contents)
 	}
+}
+
+func Test_game_flavors_from_toc_files__overridden_folder_name_toc(t *testing.T) {
+	// a game client loads a folder's flavor-specific .toc in place of its
+	// folder-name .toc, so an invalid folder-name .toc beside one is ignored.
+	cases := []struct {
+		name     string
+		given    map[string][]byte
+		expected []Flavor
+	}{
+		{"Questie", map[string][]byte{
+			"Questie/Questie.toc":       []byte("## Interface: 00000\n## Title: Questie game client not supported\n"),
+			"Questie/Questie_Mists.toc": []byte("## Interface: 50500\n"),
+		}, []Flavor{MistsFlavor}},
+		{"Bing", map[string][]byte{
+			"Bing/Bing.toc":         []byte("## Interface: 110107 50500 11507\n"),
+			"Bing/Bing_Mists.toc":   []byte("## Interface: 50500\n"),
+			"Bing/Bing_Vanilla.toc": []byte("## Interface: 11507\n"),
+		}, []Flavor{MistsFlavor, VanillaFlavor}},
+		{"Gladdy", map[string][]byte{
+			"Gladdy/Gladdy.toc":     []byte("## Title: Gladdy\n"),
+			"Gladdy/Gladdy_BCC.toc": []byte("## Title: Gladdy\n"),
+		}, []Flavor{TBCFlavor}},
+	}
+	for _, c := range cases {
+		actual, err := game_flavors_from_toc_files("https://example.org/"+c.name+".zip", c.given)
+		require.NoError(t, err, c.name)
+		assert.ElementsMatch(t, c.expected, unique_sorted_flavor_list(actual), c.name)
+	}
+}
+
+func Test_game_flavors_from_toc_files__bundle(t *testing.T) {
+	// each folder of a bundle is its own addon: a flavor-specific .toc in one
+	// folder does not excuse an invalid folder-name .toc in another.
+	given := map[string][]byte{
+		"Foo/Foo_Mists.toc": []byte("## Interface: 50500\n"),
+		"Bar/Bar.toc":       []byte("## Interface: 50500 50501\n"),
+	}
+	_, err := game_flavors_from_toc_files("https://example.org/Bundle.zip", given)
+	assert.ErrorIs(t, err, ErrInvalidTocFile)
+}
+
+func Test_game_flavors_from_toc_files__no_toc_files(t *testing.T) {
+	actual, err := game_flavors_from_toc_files("https://example.org/App.zip", map[string][]byte{})
+	require.NoError(t, err)
+	assert.Empty(t, actual)
 }
 
 // --- zip downloads

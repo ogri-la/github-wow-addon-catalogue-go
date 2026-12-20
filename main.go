@@ -30,6 +30,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1511,57 +1512,70 @@ func count_releases(releases []GithubRelease) int {
 }
 
 // returns the game flavors of the .toc files `toc_file_map` of the zip file
-// at `asset_url`, from their filenames, or from the interface versions inside
-// 'flavorless' .toc files.
-// returns `ErrInvalidTocFile` when a 'flavorless' .toc file has a missing or
-// invalid interface version. a zero interface version is valid and supports
-// no flavor.
+// at `asset_url`, from the filenames of flavor-specific .toc files such as
+// "Foo/Foo_Mists.toc", and from the interface versions inside folder-name
+// .toc files such as "Foo/Foo.toc".
+// a game client loads a folder's flavor-specific .toc in place of its
+// folder-name .toc, so an invalid interface version in a folder-name .toc is
+// tolerated when its folder has a flavor-specific .toc. it is still invalid.
+// Questie uses an interface version of "00000" this way.
+// returns `ErrInvalidTocFile` when a folder-name .toc with no flavor-specific
+// .toc beside it has a missing or invalid interface version.
 func game_flavors_from_toc_files(asset_url string, toc_file_map map[string][]byte) ([]Flavor, error) {
 	flavor_list := []Flavor{}
 	if len(toc_file_map) == 0 {
 		slog.Debug("no .toc files found in .zip asset while extracting game flavors", "url", asset_url)
 	}
 
-	for toc_filename, toc_contents := range toc_file_map {
+	// sets of folders, keyed by the folder's path in the zip.
+	flavor_specific_dir_set := map[string]bool{}
+	invalid_dir_idx := map[string]error{}
+
+	for _, toc_filename := range slices.Sorted(maps.Keys(toc_file_map)) {
 		// todo: remove this once cache cleaned up
 		if !is_toc_file(toc_filename) {
 			continue
 		}
+		dir := path.Dir(toc_filename)
 
 		_, flavor := parse_toc_filename(toc_filename)
 		if flavor != "" {
 			slog.Debug("found flavor in .toc filename, not inspecting .toc contents", "flavor", flavor, "url", asset_url)
 			flavor_list = append(flavor_list, flavor)
+			flavor_specific_dir_set[dir] = true
 			continue
 		}
 
-		// 'flavorless', parse the toc contents
+		// folder-name .toc, parse the toc contents
 		slog.Debug("flavorless .toc file, inspecting .toc contents for flavor", "url", asset_url)
-		invalid := func(err error) ([]Flavor, error) {
-			return []Flavor{}, fmt.Errorf("%w: %s in %s: %w", ErrInvalidTocFile, toc_filename, asset_url, err)
+		invalid := func(err error) {
+			invalid_dir_idx[dir] = fmt.Errorf("%w: %s in %s: %w", ErrInvalidTocFile, toc_filename, asset_url, err)
 		}
-		keyvals, err := parse_toc_file(toc_filename, toc_contents)
+		keyvals, err := parse_toc_file(toc_filename, toc_file_map[toc_filename])
 		if err != nil {
-			return invalid(err)
+			invalid(err)
+			continue
 		}
 		interface_value, present := keyvals["interface"]
 		if !present {
-			return invalid(errors.New("no 'interface' value"))
-		}
-		// an interface version of zero supports no flavor. addons such as
-		// Questie use it for a fallback .toc that every other flavor overrides.
-		if strings.Trim(interface_value, "0") == "" {
-			slog.Debug("zero interface version, .toc supports no flavor", "url", asset_url, "filename", toc_filename)
+			invalid(errors.New("no 'interface' value"))
 			continue
 		}
 		flavors, err := interface_value_to_flavor_list(interface_value)
 		if err != nil {
-			return invalid(err)
+			invalid(err)
+			continue
 		}
 		slog.Debug("found flavor(s) in .toc file contents", "flavor", flavors)
 		flavor_list = append(flavor_list, flavors...)
 	}
 
+	for _, dir := range slices.Sorted(maps.Keys(invalid_dir_idx)) {
+		if !flavor_specific_dir_set[dir] {
+			return []Flavor{}, invalid_dir_idx[dir]
+		}
+		slog.Debug("tolerating invalid folder-name .toc, its folder has a flavor-specific .toc", "url", asset_url, "error", invalid_dir_idx[dir])
+	}
 	return flavor_list, nil
 }
 

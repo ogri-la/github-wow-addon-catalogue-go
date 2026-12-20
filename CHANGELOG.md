@@ -22,11 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Searches Github stops early are logged as a warning, as results may be missing
 - API requests carry Github's recommended `Accept` and `X-GitHub-Api-Version` headers
 - Requests refused by Github are attempted 6 times, up from 5
-- An invalid `release.json` is reported and ignored, and the addon's `.zip` assets are inspected instead, where previously the addon was excluded
-- Addons with no game flavors, or with a `.toc` file whose interface version is missing or invalid, are excluded. An interface version of zero supports no flavor and is valid
+- Expired cache entries are revalidated, so unchanged responses no longer spend the hourly API budget
+- An invalid `release.json` no longer excludes its addon, the `.zip` assets are inspected instead
+  - the failure is still written to the `release.json` failure report
+- Addons with no game flavors, or a `.toc` file with a missing or invalid interface version, are excluded
+  - an invalid folder-name `.toc` is tolerated beside flavor-specific `.toc` files, which game clients load instead
 - Only the first 64 KiB of each `.toc` file in a zip is read
 - Repositories sharing a name but not an ID are de-duplicated, keeping the highest ID
-- An addon that fails to parse because a request or download failed keeps its entry from the input files, where previously it was dropped
+- An addon that fails because a request or download failed keeps its previous entry, rather than being dropped
 
 ### Fixed
 
@@ -35,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refused requests log the response body and rate-limit headers Github sent, previously discarded
 - Repositories Github withholds for legal reasons (`451`) are requested once, not 6 times
 - Project IDs no longer vary between runs when an addon's `.toc` files disagree
-- Zip downloads retry requests refused with `429` or a server error, and no longer store partial responses in the response cache
+- Zip downloads retry requests refused with `429` or a server error
+  - partial responses are no longer stored in the response cache
 
 ## [2.0.0] - 2026-09-27
 
