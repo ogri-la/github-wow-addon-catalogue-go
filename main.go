@@ -8,6 +8,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"encoding/base64"
@@ -22,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptrace"
@@ -110,9 +112,10 @@ var REPO_BLACKLIST = map[string]bool{
 	"layday/wow-addon-template": true, // template
 
 	// mine
-	"WOWRainbowUI/RainbowUI-Retail": true, // addon bundle, very large, incorrect filestructure
-	"WOWRainbowUI/RainbowUI-Era":    true, // addon bundle, very large, incorrect filestructure
-	"Expensify/App":                 true, // not an addon, not sure how it made it into list but I noticed it when it disappeared from list
+	"WOWRainbowUI/RainbowUI-Retail":    true, // addon bundle, very large, incorrect filestructure
+	"WOWRainbowUI/RainbowUI-Era":       true, // addon bundle, very large, incorrect filestructure
+	"Expensify/App":                    true, // not an addon, not sure how it made it into list but I noticed it when it disappeared from list
+	"badjoke-lab/xrpl-lending-monitor": true, // not an addon
 
 	// layday's blacklist
 	//"ogri-la/elvui":                            true, // Mirror
@@ -290,15 +293,21 @@ var INTERFACE_RANGES = map[int]Flavor{
 	12_00_00: MainlineFlavor,
 }
 
+// returns the canonical name of `flavor`, resolving an alias such as
+// "classic" to "vanilla". a flavor that is not an alias is returned as is.
+func canonical_flavor(flavor Flavor) Flavor {
+	actual_flavor, is_alias := FLAVOR_ALIAS_MAP[strings.ToLower(flavor)]
+	if is_alias {
+		return actual_flavor
+	}
+	return flavor
+}
+
 // returns a single list of unique, sorted, `Flavor` strings.
 func unique_sorted_flavor_list(fll ...[]Flavor) []Flavor {
 	flavor_list := flatten(fll...)
 	for i, flavor := range flavor_list {
-		flavor := strings.ToLower(flavor)
-		actual_flavor, is_alias := FLAVOR_ALIAS_MAP[flavor]
-		if is_alias {
-			flavor_list[i] = actual_flavor
-		}
+		flavor_list[i] = canonical_flavor(flavor)
 	}
 	flavor_list = unique(flavor_list)
 	sort.Slice(flavor_list, func(i, j int) bool {
@@ -321,8 +330,7 @@ type GithubRepo struct {
 
 // reads a csv `row` and returns a `GithubRepo`.
 // the row must have the columns of `ProjectCSVHeader`, in order.
-// the 'last updated' and 'flavors' columns are discarded, they are
-// re-derived when the repository is parsed.
+// the remaining columns are read by `project_from_csv_row`.
 // exits the program when the 'id' column is not an integer.
 func repo_from_csv_row(row []string) GithubRepo {
 	id, err := strconv.Atoi(row[0])
@@ -398,7 +406,8 @@ func (e *ReleaseDotJsonError) Unwrap() error {
 	return e.Err
 }
 
-// a Github release whose `release.json` file excludes its addon from the catalogue.
+// a Github release whose `release.json` file cannot be parsed or fails validation.
+// the file is ignored and the release's .zip assets are inspected instead.
 // written to a report to measure the use of values the specification does not support.
 type ReleaseDotJsonFailure struct {
 	Repo       string                    `json:"repo"`
@@ -408,16 +417,13 @@ type ReleaseDotJsonFailure struct {
 	Violations []ReleaseDotJsonViolation `json:"violations"`
 }
 
-func (f *ReleaseDotJsonFailure) Error() string {
-	return f.Message
-}
-
 // a Github release has many assets.
 type GithubReleaseAsset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 	ContentType        string `json:"content_type"`
 	DownloadCount      int    `json:"download_count"`
+	Size               int    `json:"size"` // bytes
 }
 
 // a Github repository has many releases.
@@ -430,12 +436,13 @@ type GithubRelease struct {
 // result of scraping a repository
 type Project struct {
 	GithubRepo
-	UpdatedDate    time.Time  `json:"updated-date"`
-	FlavorList     []Flavor   `json:"flavor-list"`
-	HasReleaseJSON bool       `json:"has-release-json"`
-	LastSeenDate   *time.Time `json:"last-seen-date,omitempty"`
-	Downloads      int        `json:"downloads"`
-	ReleaseCount   int        `json:"release-count"`
+	UpdatedDate    time.Time      `json:"updated-date"`
+	FlavorList     []Flavor       `json:"flavor-list"`
+	HasReleaseJSON bool           `json:"has-release-json"`
+	LastSeenDate   *time.Time     `json:"last-seen-date,omitempty"`
+	Downloads      int            `json:"downloads"`
+	ReleaseCount   int            `json:"release-count"`
+	ZipSizeMap     map[Flavor]int `json:"zip-size-map,omitempty"` // bytes, JSON output only
 }
 
 // returns the CSV column names, in order.
@@ -484,6 +491,33 @@ func project_to_csv_row(p Project) []string {
 		strconv.Itoa(p.Downloads),
 		strconv.Itoa(p.ReleaseCount),
 	}
+}
+
+// reads a csv `row` and returns the `Project` it describes, the reverse of
+// `project_to_csv_row`.
+// the 'downloads' and 'release_count' columns are optional, as other
+// catalogues may not have them. an unreadable date or number is left as its
+// zero value. flavors are given their canonical names.
+// exits the program when the 'id' column is not an integer.
+func project_from_csv_row(row []string) Project {
+	project := Project{GithubRepo: repo_from_csv_row(row), FlavorList: []Flavor{}}
+	if updated_date, err := time.Parse(time.RFC3339, row[5]); err == nil {
+		project.UpdatedDate = updated_date
+	}
+	if row[6] != "" {
+		project.FlavorList = unique_sorted_flavor_list(strings.Split(row[6], ","))
+	}
+	if len(row) > 11 {
+		project.HasReleaseJSON = strings.EqualFold(row[10], "true")
+		if last_seen, err := time.Parse(time.RFC3339, row[11]); err == nil {
+			project.LastSeenDate = &last_seen
+		}
+	}
+	if len(row) > 13 {
+		project.Downloads, _ = strconv.Atoi(row[12])
+		project.ReleaseCount, _ = strconv.Atoi(row[13])
+	}
+	return project
 }
 
 // convenience wrapper around a `http.Response`.
@@ -775,6 +809,42 @@ func (x LimitedRequest) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+// attempts per url in `github_download_with_retries_and_backoff` and
+// `RetryingRequest`.
+// enough for the secondary rate-limit backoff to reach its cap.
+var RETRY_ATTEMPTS = 6
+
+// pause after an unsuccessful response that is not a rate limit, such as a 5xx.
+var RETRY_PAUSE = 10 * time.Second
+
+// returns `true` when a response with `status` may succeed if sent again.
+func is_retryable(status int) bool {
+	return status == http.StatusTooManyRequests || status >= 500
+}
+
+// a `http.RoundTripper` that sends a request through `LimitedRequest`, and
+// sends it again after a pause when the response is a 429 or a 5xx, up to
+// `RETRY_ATTEMPTS` times. the pause is `Retry-After` when given, otherwise
+// `RETRY_PAUSE`. the last response is returned whatever its status.
+// for requests without a body only, as a body cannot be sent twice.
+type RetryingRequest struct{}
+
+func (x RetryingRequest) RoundTrip(req *http.Request) (*http.Response, error) {
+	for attempt := 1; ; attempt++ {
+		resp, err := LimitedRequest{}.RoundTrip(req)
+		if err != nil || !is_retryable(resp.StatusCode) || attempt == RETRY_ATTEMPTS {
+			return resp, err
+		}
+		pause := RETRY_PAUSE
+		if seconds, ok := header_int(resp.Header, "Retry-After"); ok {
+			pause = time.Duration(seconds) * time.Second
+		}
+		slog.Debug("unsuccessful response, waiting and trying again", "url", req.URL, "response", resp.StatusCode, "attempt", attempt, "pause", pause)
+		resp.Body.Close()
+		time.Sleep(pause)
+	}
+}
+
 // returns the header that asks the server to confirm `cached` is unchanged:
 // `If-None-Match` with the cached `ETag`, exactly as the server sent it.
 // returns `false` when `cached` has no `ETag`.
@@ -981,6 +1051,11 @@ func github_download(url string) (ResponseWrapper, error) {
 	return download(url, headers)
 }
 
+// the most bytes read from the start of each matching file in a zip.
+// a .toc file's metadata is at its top, and QuestieDB ships .toc files of
+// 76 MB that would otherwise be downloaded and cached whole.
+var ZIP_ENTRY_MAX_BYTES int64 = 64 * 1024
+
 // returns a map of zipped-filename => uncompressed-bytes of files within a zipfile at `url`
 // whose filenames match `zipped_file_filter`.
 // only the matched entries are read, using HTTP range requests, so the whole
@@ -1016,7 +1091,10 @@ func download_zip(url string, headers map[string]string, zipped_file_filter func
 
 	// ---
 
-	client := STATE.Client
+	// zips bypass the response cache, see `read_zip_cache_entry`. reading one
+	// takes many range requests, to Github and then to the host it redirects
+	// to, and a single refused request fails the whole zip, so each is retried.
+	client := &http.Client{Transport: RetryingRequest{}}
 
 	// a 'readerat' is an implementation of the built-in Go interface `io.ReaderAt`,
 	// that provides a means to jump around within the bytes of a remote file using
@@ -1049,7 +1127,7 @@ func download_zip(url string, headers map[string]string, zipped_file_filter func
 			}
 			defer fh.Close()
 
-			bl, err := io.ReadAll(fh)
+			bl, err := io.ReadAll(io.LimitReader(fh, ZIP_ENTRY_MAX_BYTES))
 			if err != nil {
 				// again, file is probably busted, abort.
 				return empty_response, fmt.Errorf("failed to read zip file entry: %w", err)
@@ -1074,20 +1152,14 @@ func github_zip_download(url string, zipped_file_filter func(string) bool) (map[
 	return download_zip(url, headers, zipped_file_filter)
 }
 
-// the requested url does not exist on Github.
+// the requested url does not exist on Github, or Github withholds it for
+// legal reasons, such as a DMCA takedown.
 var ErrNotFound = errors.New("not found")
-
-// attempts per url in `github_download_with_retries_and_backoff`.
-// enough for the secondary rate-limit backoff to reach its cap.
-var RETRY_ATTEMPTS = 6
-
-// pause after an unsuccessful response that is not a rate limit, such as a 5xx.
-var RETRY_PAUSE = 10 * time.Second
 
 // fetches `url` from Github, retrying up to `RETRY_ATTEMPTS` times.
 // a rate-limited attempt is not paused here: the `RateGate` holds the next
 // attempt back until Github allows it, so this call may block for minutes.
-// a 404 returns `ErrNotFound` immediately and is not retried.
+// a 404 or 451 returns `ErrNotFound` immediately and is not retried.
 // unlike `download`, a non-2xx response after the final attempt is an error.
 func github_download_with_retries_and_backoff(url string) (ResponseWrapper, error) {
 	var resp ResponseWrapper
@@ -1099,7 +1171,8 @@ func github_download_with_retries_and_backoff(url string) (ResponseWrapper, erro
 			return ResponseWrapper{}, err
 		}
 
-		if resp.StatusCode == 404 {
+		// both are permanent, a retry gets the same answer.
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnavailableForLegalReasons {
 			return ResponseWrapper{}, ErrNotFound
 		}
 
@@ -1320,21 +1393,13 @@ func interface_value_to_flavor_list(interface_val string) ([]Flavor, error) {
 	return flavor_list, nil
 }
 
-// downloads a file asset from a Github release,
-// extracts any .toc files from within it,
-// parsing their contents,
-// and returning a map of any project-ids to their values.
-// for example: {"X-WoWI-ID" => "1234", ...}
-func extract_project_ids_from_toc_files(asset_url string) (map[string]string, error) {
+// returns the project IDs in the .toc files `toc_file_map` of the zip file at
+// `asset_url`, keyed by .toc field name.
+func project_ids_from_toc_files(asset_url string, toc_file_map map[string][]byte) (map[string]string, error) {
 	empty_response := map[string]string{}
 
-	toc_file_map, err := github_zip_download(asset_url, is_toc_file)
-	if err != nil {
-		return empty_response, fmt.Errorf("failed to process remote zip file: %w", err)
-	}
-
 	if len(toc_file_map) == 0 {
-		slog.Warn("no .toc files found in .zip asset while extracting project ids", "url", asset_url)
+		slog.Debug("no .toc files found in .zip asset while extracting project ids", "url", asset_url)
 	}
 
 	project_id_list := []string{
@@ -1355,8 +1420,17 @@ func extract_project_ids_from_toc_files(asset_url string) (map[string]string, er
 	project_id_map := map[string]string{}
 	uncertain_project_id_map := map[string]string{}
 
+	// shortest .toc filename first, as a bundled addon's .toc is usually the
+	// main addon's name with a suffix: "GatherMate.toc" before
+	// "GatherMate_Data.toc". the first .toc to give an ID wins, so the result
+	// does not depend on map order.
+	zipfile_entry_list := slices.SortedFunc(maps.Keys(toc_file_map), func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(filepath.Base(a)), len(filepath.Base(b))), strings.Compare(a, b))
+	})
+
 	var project_id_map_ptr map[string]string
-	for zipfile_entry, toc_bytes := range toc_file_map {
+	for _, zipfile_entry := range zipfile_entry_list {
+		toc_bytes := toc_file_map[zipfile_entry]
 		// temporary, remove once cache cleaned up
 		if !is_toc_file(zipfile_entry) {
 			continue
@@ -1376,7 +1450,9 @@ func extract_project_ids_from_toc_files(asset_url string) (map[string]string, er
 		for _, key := range project_id_list {
 			val, present := keyvals[key]
 			if present && val != "" && val != "0" {
-				project_id_map_ptr[key] = val
+				if _, id_set := project_id_map_ptr[key]; !id_set {
+					project_id_map_ptr[key] = val
+				}
 				_, id_present := keyval_idx[key]
 				if !id_present {
 					keyval_idx[key] = map[string]int{}
@@ -1405,6 +1481,19 @@ func extract_project_ids_from_toc_files(asset_url string) (map[string]string, er
 	return uncertain_project_id_map, nil
 }
 
+// downloads a file asset from a Github release,
+// extracts any .toc files from within it,
+// parsing their contents,
+// and returning a map of any project-ids to their values.
+// for example: {"x-wowi-id": "1234", ...}
+func extract_project_ids_from_toc_files(asset_url string) (map[string]string, error) {
+	toc_file_map, err := github_zip_download(asset_url, is_toc_file)
+	if err != nil {
+		return map[string]string{}, fmt.Errorf("failed to process remote zip file: %w", err)
+	}
+	return project_ids_from_toc_files(asset_url, toc_file_map)
+}
+
 // sums up all download counts from all assets across all releases.
 func calculate_total_downloads(releases []GithubRelease) int {
 	total := 0
@@ -1421,58 +1510,100 @@ func count_releases(releases []GithubRelease) int {
 	return len(releases)
 }
 
-// extract the flavors from the filenames
-// for 'flavorless' toc files,
-// parse the file contents looking for interface versions
-func extract_game_flavors_from_tocs(asset_list []GithubReleaseAsset) ([]Flavor, error) {
+// returns the game flavors of the .toc files `toc_file_map` of the zip file
+// at `asset_url`, from their filenames, or from the interface versions inside
+// 'flavorless' .toc files.
+// returns `ErrInvalidTocFile` when a 'flavorless' .toc file has a missing or
+// invalid interface version. a zero interface version is valid and supports
+// no flavor.
+func game_flavors_from_toc_files(asset_url string, toc_file_map map[string][]byte) ([]Flavor, error) {
 	flavor_list := []Flavor{}
-	for _, asset := range asset_list {
-		toc_file_map, err := github_zip_download(asset.BrowserDownloadURL, is_toc_file)
-		if err != nil {
-			slog.Error("failed to process remote zip file", "error", err)
+	if len(toc_file_map) == 0 {
+		slog.Debug("no .toc files found in .zip asset while extracting game flavors", "url", asset_url)
+	}
+
+	for toc_filename, toc_contents := range toc_file_map {
+		// todo: remove this once cache cleaned up
+		if !is_toc_file(toc_filename) {
 			continue
 		}
 
-		if len(toc_file_map) == 0 {
-			slog.Warn("no .toc files found in .zip asset while extracting game flavors", "url", asset.BrowserDownloadURL)
+		_, flavor := parse_toc_filename(toc_filename)
+		if flavor != "" {
+			slog.Debug("found flavor in .toc filename, not inspecting .toc contents", "flavor", flavor, "url", asset_url)
+			flavor_list = append(flavor_list, flavor)
+			continue
 		}
 
-		for toc_filename, toc_contents := range toc_file_map {
-			// todo: remove this once cache cleaned up
-			if !is_toc_file(toc_filename) {
+		// 'flavorless', parse the toc contents
+		slog.Debug("flavorless .toc file, inspecting .toc contents for flavor", "url", asset_url)
+		invalid := func(err error) ([]Flavor, error) {
+			return []Flavor{}, fmt.Errorf("%w: %s in %s: %w", ErrInvalidTocFile, toc_filename, asset_url, err)
+		}
+		keyvals, err := parse_toc_file(toc_filename, toc_contents)
+		if err != nil {
+			return invalid(err)
+		}
+		interface_value, present := keyvals["interface"]
+		if !present {
+			return invalid(errors.New("no 'interface' value"))
+		}
+		// an interface version of zero supports no flavor. addons such as
+		// Questie use it for a fallback .toc that every other flavor overrides.
+		if strings.Trim(interface_value, "0") == "" {
+			slog.Debug("zero interface version, .toc supports no flavor", "url", asset_url, "filename", toc_filename)
+			continue
+		}
+		flavors, err := interface_value_to_flavor_list(interface_value)
+		if err != nil {
+			return invalid(err)
+		}
+		slog.Debug("found flavor(s) in .toc file contents", "flavor", flavors)
+		flavor_list = append(flavor_list, flavors...)
+	}
+
+	return flavor_list, nil
+}
+
+// returns the game flavors of the zip file `asset`, see
+// `game_flavors_from_toc_files`.
+// returns an error when the zip cannot be downloaded or read, rather than no
+// flavors, so a failed download is not mistaken for an addon with no flavors.
+func extract_game_flavors_from_zip(asset GithubReleaseAsset) ([]Flavor, error) {
+	toc_file_map, err := github_zip_download(asset.BrowserDownloadURL, is_toc_file)
+	if err != nil {
+		return []Flavor{}, fmt.Errorf("failed to process remote zip file %s: %w", asset.BrowserDownloadURL, err)
+	}
+	return game_flavors_from_toc_files(asset.BrowserDownloadURL, toc_file_map)
+}
+
+// a zip file asset and the game flavors it supports.
+type flavored_zip struct {
+	flavor_list []Flavor
+	size        int // bytes
+	nolib       bool
+}
+
+// returns the size of the zip serving each flavor in `zip_list`, keyed by
+// canonical flavor like `unique_sorted_flavor_list`.
+// a zip that bundles its libraries is preferred over a 'nolib' zip of the same
+// flavor, otherwise the earliest zip in `zip_list` wins.
+func zip_size_map(zip_list []flavored_zip) map[Flavor]int {
+	size_map := map[Flavor]int{}
+	for _, nolib := range []bool{false, true} {
+		for _, candidate := range zip_list {
+			if candidate.nolib != nolib {
 				continue
 			}
-
-			_, flavor := parse_toc_filename(toc_filename)
-			if flavor != "" {
-				slog.Debug("found flavor in .toc filename, not inspecting .toc contents", "flavor", flavor, "url", asset.BrowserDownloadURL)
-				flavor_list = append(flavor_list, flavor)
-			} else {
-				// 'flavorless', parse the toc contents
-				slog.Debug("flavorless .toc file, inspecting .toc contents for flavor", "url", asset.BrowserDownloadURL)
-				keyvals, err := parse_toc_file(toc_filename, toc_contents)
-				if err != nil {
-					// couldn't parse this .toc file for some reason, move on to next .toc file
-					slog.Error("failed to parse zip file entry .toc contents", "contents", string(toc_contents), "error", err)
-					continue
-				}
-				interface_value, present := keyvals["interface"]
-				if !present {
-					slog.Warn("no 'interface' value found in toc file", "filename", toc_filename, "asset", asset.BrowserDownloadURL)
-				} else {
-					flavors, err := interface_value_to_flavor_list(interface_value)
-					if err != nil {
-						slog.Error("failed to parse interface number to a flavor", "error", err)
-						continue
-					}
-					slog.Debug("found flavor(s) in .toc file contents", "flavor", flavors)
-					flavor_list = append(flavor_list, flavors...)
+			for _, flavor := range candidate.flavor_list {
+				flavor = canonical_flavor(flavor)
+				if _, present := size_map[flavor]; !present {
+					size_map[flavor] = candidate.size
 				}
 			}
 		}
 	}
-
-	return flavor_list, nil
+	return size_map
 }
 
 // returns the value in `doc` at the JSON pointer `pointer`, or nil when absent.
@@ -1483,7 +1614,7 @@ func json_pointer_value(doc any, pointer string) any {
 		return doc
 	}
 	node := doc
-	for _, token := range strings.Split(strings.TrimPrefix(pointer, "/"), "/") {
+	for token := range strings.SplitSeq(strings.TrimPrefix(pointer, "/"), "/") {
 		token = strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")
 		switch typed_node := node.(type) {
 		case map[string]any:
@@ -1646,7 +1777,7 @@ func parse_release_dot_json(release_dot_json_bytes []byte) (*ReleaseDotJson, err
 	err = STATE.Schema.Validate(raw)
 	if err != nil {
 		// future: error data is rich, can something nicer be emitted?
-		slog.Warn("failed to validate", "raw", raw, "error", err)
+		slog.Debug("failed to validate", "raw", raw, "error", err)
 		return nil, &ReleaseDotJsonError{
 			Violations: schema_violations(STATE.SchemaDoc, raw, err),
 			Err:        fmt.Errorf("release.json file failed to validate against schema: %w", err),
@@ -1689,8 +1820,16 @@ func parse_release_dot_json(release_dot_json_bytes []byte) (*ReleaseDotJson, err
 var ErrNoReleasesFound = fmt.Errorf("does not use Github releases")
 var ErrNoReleaseCandidateFound = fmt.Errorf("failed to find a release.json file or a downloadable addon from the assets")
 
-// the repository does not exist on Github: deleted, made private or renamed
-// without a redirect. distinct from `ErrNotFound`, which any missing url
+// the release's .zip assets support no game flavor, usually because they
+// contain no .toc files and are not addons.
+var ErrNoFlavorsFound = errors.New("no game flavors found")
+
+// a .toc file has a missing or invalid value the game needs, such as its
+// interface version. the addon is excluded until its author fixes it.
+var ErrInvalidTocFile = errors.New("invalid .toc file")
+
+// the repository does not exist on Github: deleted, made private, renamed
+// without a redirect or withheld for legal reasons. distinct from `ErrNotFound`, which any missing url
 // yields, so a vanished repository can be told apart from a missing asset.
 var ErrRepoNotFound = errors.New("repository not found")
 
@@ -1773,12 +1912,13 @@ func select_release(release_list []GithubRelease, release_number int) (GithubRel
 // release when the latest one is known to be broken, see `REPO_EXCEPTIONS`.
 // returns `ErrRepoNotFound` when the repository no longer exists,
 // `ErrNoReleasesFound` when it has no releases or fewer than
-// `release_number` of them, `ErrNoReleaseCandidateFound` when the
-// selected release has nothing to inspect, and a `*ReleaseDotJsonFailure`
-// when its `release.json` cannot be parsed or fails validation.
-// a repository that cannot be parsed is excluded from the catalogue, so both
+// `release_number` of them, and `ErrNoReleaseCandidateFound` when the
+// selected release has nothing to inspect.
+// a repository that cannot be parsed is excluded from the catalogue, so these
 // errors are expected rather than exceptional.
-func parse_repo(repo GithubRepo, release_number int) (Project, error) {
+// a `*ReleaseDotJsonFailure` is returned, with or without an error, when the
+// release's `release.json` cannot be parsed or fails validation.
+func parse_repo(repo GithubRepo, release_number int) (Project, *ReleaseDotJsonFailure, error) {
 	slog.Info("parsing repo", "repo", repo.FullName)
 
 	var empty_response Project
@@ -1789,13 +1929,13 @@ func parse_repo(repo GithubRepo, release_number int) (Project, error) {
 		// a repository with releases disabled or none published returns an
 		// empty listing, not a 404.
 		if errors.Is(err, ErrNotFound) {
-			return empty_response, ErrRepoNotFound
+			return empty_response, nil, ErrRepoNotFound
 		}
-		return empty_response, fmt.Errorf("failed to fetch releases: %w", err)
+		return empty_response, nil, fmt.Errorf("failed to fetch releases: %w", err)
 	}
 
 	if len(all_releases) == 0 {
-		return empty_response, ErrNoReleasesFound
+		return empty_response, nil, ErrNoReleasesFound
 	}
 
 	total_downloads := calculate_total_downloads(all_releases)
@@ -1804,33 +1944,33 @@ func parse_repo(repo GithubRepo, release_number int) (Project, error) {
 
 	github_release, err := select_release(all_releases, release_number)
 	if err != nil {
-		return empty_response, err
+		return empty_response, nil, err
 	}
 
+	// an invalid `release.json` is reported and then ignored, as many are an
+	// unrelated file of the same name. the .zip assets are inspected instead.
 	var release_dot_json *ReleaseDotJson
+	var failure *ReleaseDotJsonFailure
 	for _, asset := range github_release.AssetList {
 		if asset.Name == "release.json" {
 			asset_resp, err := github_download_with_retries_and_backoff(asset.BrowserDownloadURL)
 			if err != nil {
-				return empty_response, fmt.Errorf("failed to download release.json: %w", err)
+				return empty_response, nil, fmt.Errorf("failed to download release.json: %w", err)
 			}
 
 			release_dot_json, err = parse_release_dot_json(asset_resp.Bytes)
 			if err != nil {
-				// todo: if we return here then the addon is skipped entirely.
-				// instead, should probably just ignore the release.json and move on.
-				failure := &ReleaseDotJsonFailure{
+				release_dot_json = nil
+				failure = &ReleaseDotJsonFailure{
 					Repo:       repo.FullName,
 					Release:    github_release.Name,
 					URL:        asset.BrowserDownloadURL,
 					Message:    err.Error(),
 					Violations: []ReleaseDotJsonViolation{},
 				}
-				var release_dot_json_err *ReleaseDotJsonError
-				if errors.As(err, &release_dot_json_err) {
+				if release_dot_json_err, ok := errors.AsType[*ReleaseDotJsonError](err); ok {
 					failure.Violations = release_dot_json_err.Violations
 				}
-				return empty_response, failure
 			}
 
 			break
@@ -1838,6 +1978,7 @@ func parse_repo(repo GithubRepo, release_number int) (Project, error) {
 	}
 
 	flavor_list := []Flavor{}
+	zip_list := []flavored_zip{}
 	project_id_map := map[string]string{}
 
 	if release_dot_json != nil {
@@ -1845,8 +1986,18 @@ func parse_repo(repo GithubRepo, release_number int) (Project, error) {
 
 		// ensure at least one release in 'releases' is available
 		for _, entry := range release_dot_json.ReleaseJsonEntryList {
+			entry_flavor_list := []Flavor{}
 			for _, metadata := range entry.Metadata {
-				flavor_list = append(flavor_list, metadata.Flavor)
+				entry_flavor_list = append(entry_flavor_list, metadata.Flavor)
+			}
+			flavor_list = append(flavor_list, entry_flavor_list...)
+
+			// an entry whose file is not an asset of the release has no size.
+			asset_idx := slices.IndexFunc(github_release.AssetList, func(asset GithubReleaseAsset) bool {
+				return asset.Name == entry.Filename
+			})
+			if asset_idx != -1 {
+				zip_list = append(zip_list, flavored_zip{entry_flavor_list, github_release.AssetList[asset_idx].Size, entry.NoLib})
 			}
 		}
 
@@ -1878,13 +2029,16 @@ func parse_repo(repo GithubRepo, release_number int) (Project, error) {
 		}
 
 		if len(zip_file_asset_list) == 0 {
-			return empty_response, ErrNoReleaseCandidateFound
+			return empty_response, failure, ErrNoReleaseCandidateFound
 		}
 
-		// extract flavors ...
-		flavor_list, err = extract_game_flavors_from_tocs(zip_file_asset_list)
-		if err != nil {
-			return empty_response, fmt.Errorf("failed to parse .toc files in assets")
+		for _, asset := range zip_file_asset_list {
+			asset_flavor_list, err := extract_game_flavors_from_zip(asset)
+			if err != nil {
+				return empty_response, failure, err
+			}
+			flavor_list = append(flavor_list, asset_flavor_list...)
+			zip_list = append(zip_list, flavored_zip{asset_flavor_list, asset.Size, false})
 		}
 
 		for _, asset := range zip_file_asset_list {
@@ -1900,6 +2054,9 @@ func parse_repo(repo GithubRepo, release_number int) (Project, error) {
 
 	repo.ProjectIDMap = project_id_map
 	flavor_list = unique_sorted_flavor_list(flavor_list)
+	if len(flavor_list) == 0 {
+		return empty_response, failure, ErrNoFlavorsFound
+	}
 
 	slog.Debug("found flavors", "flavor-list", flavor_list, "repo", repo.FullName)
 
@@ -1911,23 +2068,72 @@ func parse_repo(repo GithubRepo, release_number int) (Project, error) {
 		LastSeenDate:   &STATE.RunStart,
 		Downloads:      total_downloads,
 		ReleaseCount:   release_count,
+		ZipSizeMap:     zip_size_map(zip_list),
 	}
-	return project, nil
+	return project, failure, nil
+}
+
+// returns the repository of each project in `project_list`.
+func repo_list_of(project_list []Project) []GithubRepo {
+	repo_list := []GithubRepo{}
+	for _, project := range project_list {
+		repo_list = append(repo_list, project.GithubRepo)
+	}
+	return repo_list
+}
+
+// returns the projects in `project_list` that may stand in for a repository
+// that fails to parse for a reason of this program's, such as a failed
+// download, keyed by repository ID.
+// a project qualifies when it has game flavors and an updated date. when
+// several share an ID, the one seen most recently wins, then the later one.
+func carried_project_idx(project_list []Project) map[int]Project {
+	last_seen := func(project Project) time.Time {
+		if project.LastSeenDate == nil {
+			return time.Time{}
+		}
+		return *project.LastSeenDate
+	}
+	project_idx := map[int]Project{}
+	for _, project := range project_list {
+		if len(project.FlavorList) == 0 || project.UpdatedDate.IsZero() {
+			continue
+		}
+		existing, present := project_idx[project.ID]
+		if !present || !last_seen(project).Before(last_seen(existing)) {
+			project_idx[project.ID] = project
+		}
+	}
+	return project_idx
 }
 
 // parses many `GithubRepo` structs in to a list of `Project` structs.
-// `GithubRepo` structs that fail to parse are excluded from the final list.
-// also returns the `release.json` failures that caused an exclusion.
-func parse_repo_list(repo_list []GithubRepo) ([]Project, []ReleaseDotJsonFailure) {
+// `GithubRepo` structs that fail to parse are excluded from the final list,
+// except when the failure is this program's, such as a failed download, and
+// `carried_idx` has a previous entry for the repository. that entry is kept.
+// also returns every `release.json` failure found.
+func parse_repo_list(repo_list []GithubRepo, carried_idx map[int]Project) ([]Project, []ReleaseDotJsonFailure) {
 	var wg sync.WaitGroup
 	project_chan := make(chan Project, 10)
 
 	var failure_lock sync.Mutex
 	failure_list := []ReleaseDotJsonFailure{}
 
+	// the addon's own data is at fault, not this program.
+	parse_repo_reporting_failures := func(repo GithubRepo, release_number int) (Project, error) {
+		project, failure, err := parse_repo(repo, release_number)
+		if failure != nil {
+			slog.Warn("invalid release.json, inspecting .zip assets instead", "repo", repo.FullName, "url", failure.URL, "violations", failure.Violations, "error", failure.Message)
+			failure_lock.Lock()
+			failure_list = append(failure_list, *failure)
+			failure_lock.Unlock()
+		}
+		return project, err
+	}
+
 	for _, repo := range repo_list {
 		wg.Go(func() {
-			project, err := parse_repo(repo, 1)
+			project, err := parse_repo_reporting_failures(repo, 1)
 			if err != nil {
 
 				// the latest release is known to be broken,
@@ -1935,7 +2141,7 @@ func parse_repo_list(repo_list []GithubRepo) ([]Project, []ReleaseDotJsonFailure
 				if errors.Is(err, ErrNoReleaseCandidateFound) {
 					_, is_awkward := REPO_EXCEPTIONS[repo.FullName]
 					if is_awkward {
-						project, err = parse_repo(repo, 2)
+						project, err = parse_repo_reporting_failures(repo, 2)
 					}
 				}
 
@@ -1945,19 +2151,25 @@ func parse_repo_list(repo_list []GithubRepo) ([]Project, []ReleaseDotJsonFailure
 						slog.Info("undownloadable addon, skipping", "repo", repo.FullName, "error", err)
 						return
 					}
+					// the addon's own data is at fault. its author will find it.
+					if errors.Is(err, ErrNoFlavorsFound) || errors.Is(err, ErrInvalidTocFile) {
+						slog.Info("unusable addon, skipping", "repo", repo.FullName, "error", err)
+						return
+					}
 					// input files carry repositories that have since been
 					// deleted, renamed or made private. nothing to action.
 					if errors.Is(err, ErrRepoNotFound) {
 						slog.Warn("repository not found, skipping", "repo", repo.FullName)
 						return
 					}
-					// the addon's own data is at fault, not this program.
-					var failure *ReleaseDotJsonFailure
-					if errors.As(err, &failure) {
-						slog.Warn("invalid release.json, skipping", "repo", repo.FullName, "url", failure.URL, "violations", failure.Violations, "error", err)
-						failure_lock.Lock()
-						failure_list = append(failure_list, *failure)
-						failure_lock.Unlock()
+					// the failure is this program's, such as a failed download.
+					// the addon still exists, so its previous entry is kept.
+					if carried, present := carried_idx[repo.ID]; present {
+						slog.Warn("failed to parse addon, keeping its previous entry", "repo", repo.FullName, "last-seen", carried.LastSeenDate, "error", err)
+						project_id_map := carried.ProjectIDMap
+						carried.GithubRepo = repo
+						carried.ProjectIDMap = project_id_map
+						project_chan <- carried
 						return
 					}
 					slog.Error("error parsing GithubRepo into a Project, skipping", "repo", repo.FullName, "error", err)
@@ -1994,8 +2206,6 @@ func parse_repo_list(repo_list []GithubRepo) ([]Project, []ReleaseDotJsonFailure
 var SEARCH_RESULT_WINDOW = 1000
 
 // results per page of search results, the most Github allows.
-// every search request uses it, so a slice probe and the first page of the
-// slice share a url and a cache entry.
 var SEARCH_PER_PAGE = 100
 
 // a slice reporting more results than this is split rather than fetched.
@@ -2006,8 +2216,9 @@ var SEARCH_PER_PAGE = 100
 var SEARCH_SPLIT_THRESHOLD = 500
 
 // upper bound of the initial `size:` slice, in bytes.
-// three orders of magnitude above the largest workflow file seen so far.
-var SEARCH_MAX_FILE_SIZE = 999999
+// Github's code search only indexes files smaller than 384 KB, so the empty
+// range above it is never probed.
+var SEARCH_MAX_FILE_SIZE = 384*1024 - 1
 
 // the day repository search slicing starts from, before Github's first
 // repository. `created:` slice bounds are counted in days from here.
@@ -2017,29 +2228,30 @@ var SEARCH_EPOCH = time.Date(2007, 1, 1, 0, 0, 0, 0, time.UTC)
 // separates the bisection logic from the network so it can be tested.
 type search_fetcher func(endpoint, search_query string, page, per_page int) (string, error)
 
-// reads the page of search results `jsonstr` and reports what remains,
-// returning a pair of (remaining pages, total results).
-// a partial final page counts as a remaining page.
-// returns an error when `jsonstr` has no 'total_count' field.
-//
-// both values derive from 'total_count', which is only trustworthy on
-// `/search/repositories`. `/search/code` under-reports it and serves results
-// past it, so code searches use the total to size a slice and never to decide
-// whether another page exists. see `fetch_all_pages`.
-//
-// todo: replace this with the 'next' url from the `Link` response header:
-// Link: <https://api.github.com/search/code?q=path%3A.github%2Fworkflows+bigwigsmods+packager&per_page=100&page=8>; rel="prev", <https://api.github.com/search/code?q=path%3A.github%2Fworkflows+bigwigsmods+packager&per_page=100&page=10>; rel="next", <https://api.github.com/search/code?q=path%3A.github%2Fworkflows+bigwigsmods+packager&per_page=100&page=10>; rel="last", <https://api.github.com/search/code?q=path%3A.github%2Fworkflows+bigwigsmods+packager&per_page=100&page=1>; rel="first"
-func more_pages(page, per_page int, jsonstr string) (int, int, error) {
-	val := gjson.Get(jsonstr, "total_count")
-	if !val.Exists() {
-		return 0, 0, errors.New("expected field 'total_count' not found, cannot paginate")
+// one page of search results, as Github serves it.
+// `body` is kept whole for `search_results_to_struct_list`.
+type search_page struct {
+	body        string
+	total_count int  // an estimate on `/search/code`, see `SEARCH_SPLIT_THRESHOLD`
+	num_items   int  // a page short of `SEARCH_PER_PAGE` is the last page
+	incomplete  bool // Github stopped the search early, results may be missing
+}
+
+// reads the page of search results `body`.
+// returns an error when `body` lacks the 'total_count' or 'items' fields
+// Github always sends, as it is not a page of search results.
+func parse_search_page(body string) (search_page, error) {
+	fields := gjson.GetMany(body, "total_count", "items", "incomplete_results")
+	total_count, items, incomplete := fields[0], fields[1], fields[2]
+	if !total_count.Exists() || !items.IsArray() {
+		return search_page{}, errors.New("expected fields 'total_count' and 'items' not found")
 	}
-	total := int(val.Int())
-	fetched := page * per_page                       // page 3 of 100 => 300
-	remaining := total - fetched                     // 743 - 300 = 443
-	remaining_pages := ceil_div(remaining, per_page) // 443 / 100 => 5, the last page partial
-	slog.Debug("pagination", "total-results", total, "current-page", page, "results-per-page", per_page, "remaining-pages", remaining_pages)
-	return remaining_pages, total, nil
+	return search_page{
+		body:        body,
+		total_count: int(total_count.Int()),
+		num_items:   len(items.Array()),
+		incomplete:  incomplete.Bool(),
+	}, nil
 }
 
 // renders the inclusive range `lo..hi` as a search qualifier on
@@ -2088,40 +2300,49 @@ func github_search_fetcher(endpoint, search_query string, page, per_page int) (s
 	return resp.Text, nil
 }
 
-// fetches every page of `search_query`, up to the limit of Github's result
-// window, returning the pages and whether the window was exhausted.
+// fetches page `page` of `search_query`.
+// exits the program when the page cannot be fetched or read, because a partial
+// catalogue looks like addons have been removed.
+func fetch_page(fetch search_fetcher, endpoint, search_query string, page int) search_page {
+	body, err := fetch(endpoint, search_query, page, SEARCH_PER_PAGE)
+	if err != nil {
+		slog.Error("error requesting search results", "endpoint", endpoint, "query", search_query, "page", page, "error", err)
+		fatal()
+	}
+	result, err := parse_search_page(body)
+	if err != nil {
+		slog.Error("error reading search results", "endpoint", endpoint, "query", search_query, "page", page, "error", err, "body", truncate(body, 256))
+		fatal()
+	}
+	if result.incomplete {
+		slog.Warn("Github timed out the search, results may be missing", "endpoint", endpoint, "query", search_query, "page", page)
+	}
+	return result
+}
+
+// fetches the pages of `search_query` that follow `first`, up to the limit of
+// Github's result window, returning every page including `first` and whether
+// the window was exhausted.
 // an exhausted window means results are being missed and the query must be
 // narrowed.
 // pagination stops on a short page rather than on `total_count`: Github
 // under-reports the total on sliced code searches, sometimes by 40% or more,
 // and keeps serving results well past it.
-// exits the program when a page cannot be fetched, because a partial catalogue
-// looks like addons have been removed.
-func fetch_all_pages(fetch search_fetcher, endpoint, search_query string) ([]string, bool) {
-	per_page := SEARCH_PER_PAGE
-	max_page := SEARCH_RESULT_WINDOW / per_page
-
+func fetch_all_pages(fetch search_fetcher, endpoint, search_query string, first search_page) ([]string, bool) {
+	max_page := SEARCH_RESULT_WINDOW / SEARCH_PER_PAGE
 	results := []string{}
-	for page := 1; ; page++ {
-		body, err := fetch(endpoint, search_query, page, per_page)
-		if err != nil {
-			slog.Error("error requesting search results", "endpoint", endpoint, "query", search_query, "page", page, "error", err)
-			fatal()
-		}
-
-		num_items := len(gjson.Get(body, "items").Array())
-		if num_items == 0 {
-			return results, false
-		}
-		results = append(results, body)
-
-		if num_items < per_page {
-			return results, false
+	current := first
+	for page := 1; current.num_items > 0; page++ {
+		results = append(results, current.body)
+		if current.num_items < SEARCH_PER_PAGE {
+			break
 		}
 		if page >= max_page {
 			return results, true
 		}
+		current = fetch_page(fetch, endpoint, search_query, page+1)
 	}
+	return results, false
 }
 
 // fetches `search_query` restricted to the slice `lo` to `hi` of `qualify`'s
@@ -2132,30 +2353,16 @@ func fetch_all_pages(fetch search_fetcher, endpoint, search_query string) ([]str
 func search_slice(fetch search_fetcher, qualify slice_qualifier, endpoint, search_query string, lo, hi int) []string {
 	sliced_query := qualify(search_query, lo, hi)
 
-	// probe the slice before fetching it, so an oversized slice costs one
-	// request rather than a full window of pages.
-	// the probe is a full first page: a request costs the same whatever its
-	// size, and when the slice fits, `fetch_all_pages` asks for the same url
-	// again and is answered from the response cache.
-	// only an oversized total is acted on. an empty slice is settled by
-	// `fetch_all_pages`, which believes a page of zero results and not a count.
-	if lo < hi {
-		body, err := fetch(endpoint, sliced_query, 1, SEARCH_PER_PAGE)
-		if err != nil {
-			slog.Error("error probing search results", "endpoint", endpoint, "query", sliced_query, "error", err)
-			fatal()
-		}
-		_, total_count, err := more_pages(1, 1, body)
-		if err != nil {
-			slog.Error("error reading probe results", "query", sliced_query, "error", err)
-			fatal()
-		}
-		if total_count > SEARCH_SPLIT_THRESHOLD {
-			return split_slice(fetch, qualify, endpoint, search_query, lo, hi, total_count)
-		}
+	// the first page is also a probe: an oversized slice is split at the cost
+	// of one request rather than a full window of pages.
+	// only an oversized total is acted on. an empty slice is settled by its
+	// first page, which is believed over the count.
+	first := fetch_page(fetch, endpoint, sliced_query, 1)
+	if lo < hi && first.total_count > SEARCH_SPLIT_THRESHOLD {
+		return split_slice(fetch, qualify, endpoint, search_query, lo, hi, first.total_count)
 	}
 
-	results, saturated := fetch_all_pages(fetch, endpoint, sliced_query)
+	results, saturated := fetch_all_pages(fetch, endpoint, sliced_query, first)
 	if !saturated {
 		return results
 	}
@@ -2215,53 +2422,42 @@ func search_github(endpoint string, search_query string) []string {
 // `search_result` is either a 'code' result or a 'repository' result,
 // the two types have different sets of available fields.
 func search_result_to_struct(search_result string) (GithubRepo, error) {
-	empty_response := GithubRepo{}
+	var repo GithubRepo
 
 	// 'code' result, nested value, many missing fields
 	repo_field := gjson.Get(search_result, "repository")
-	var repo GithubRepo
-	var err error
 	if repo_field.Exists() {
-		err = json.Unmarshal([]byte(repo_field.String()), &repo)
+		err := json.Unmarshal([]byte(repo_field.Raw), &repo)
 		if err != nil {
-			slog.Error("failed to unmarshal 'code' search result to GithubRepo struct", "search-result", search_result, "error", err)
-			return empty_response, err
+			return GithubRepo{}, fmt.Errorf("failed to unmarshal 'code' search result: %w", err)
 		}
 		return repo, nil
 	}
 
 	// 'repository' result
-	err = json.Unmarshal([]byte(search_result), &repo)
+	err := json.Unmarshal([]byte(search_result), &repo)
 	if err != nil {
-		slog.Error("failed to unmarshal 'repository' search result to GithubRepo struct", "search-result", search_result, "error", err)
-		return repo, err
+		return GithubRepo{}, fmt.Errorf("failed to unmarshal 'repository' search result: %w", err)
 	}
-
 	return repo, nil
 }
 
-// convert a page of search results into a list of `GithubRepo` structs.
-func search_results_to_struct_list(search_results_list []string) []GithubRepo {
+// converts every item in the pages of search results `page_list` to a
+// `GithubRepo` struct.
+// exits the program on an item that is not a repository, because a partial
+// catalogue looks like addons have been removed.
+func search_results_to_struct_list(page_list []string) []GithubRepo {
 	results := []GithubRepo{}
-	for _, search_results := range search_results_list {
-		item_list := gjson.Get(search_results, "items")
-		if !item_list.Exists() {
-			slog.Error("no 'items' found in search results", "search-results", search_results)
-			panic("programming error")
-		}
-
-		for _, item := range item_list.Array() {
-			github_repo, err := search_result_to_struct(item.String())
+	for _, page := range page_list {
+		for _, item := range gjson.Get(page, "items").Array() {
+			github_repo, err := search_result_to_struct(item.Raw)
+			if err == nil && github_repo.Name == "" {
+				err = errors.New("search result has no repository name")
+			}
 			if err != nil {
-				slog.Error("skipping item", "error", err)
-				panic("programming error") // todo: remove. temporary while we debug
+				slog.Error("bad search result", "search-result", item.Raw, "error", err)
+				fatal()
 			}
-
-			if github_repo.Name == "" {
-				slog.Error("skipping item, bad search result", "repo", item)
-				panic("programming error") // todo: remove. temporary while we debug
-			}
-
 			results = append(results, github_repo)
 		}
 	}
@@ -2300,15 +2496,14 @@ func is_excluded_fn(blacklist map[string]bool, filter *regexp.Regexp) func(Githu
 	}
 }
 
-// searches Github for addon repositories,
-// converts results to `GithubRepo` structs,
-// de-duplicates and sorts results,
-// returns a set of unique `GithubRepo` structs.
+// searches Github for addon repositories, returning them in search order.
+// a repository found by more than one search appears once per search:
+// `unique_repo_list` keeps the last.
 func get_projects(filter *regexp.Regexp) []GithubRepo {
-	repo_idx := map[int]GithubRepo{}
 	search_list := [][]string{
 		// order is important.
-		// duplicate 'code' results are replaced by 'repositories' results, etc.
+		// 'repositories' results carry more fields than 'code' results and must
+		// come last, so they replace 'code' results in `unique_repo_list`.
 		// note! as of 2024-04-07 API search results differ from WEB search results,
 		// with fewer results and notable absences.
 		{"code", "path:.github/workflows bigwigsmods packager"},
@@ -2323,35 +2518,23 @@ func get_projects(filter *regexp.Regexp) []GithubRepo {
 
 	// note: no real savings with async here, Github throttles searches heavily
 
+	repo_list := []GithubRepo{}
 	for _, pair := range search_list {
 		endpoint, query := pair[0], pair[1]
 		search_results := search_github(endpoint, query)
 		for _, repo := range search_results_to_struct_list(search_results) {
 			pattern, excluded := is_excluded(REPO_BLACKLIST, filter, repo.FullName)
-			if excluded {
-				_, present := WARNED[repo.FullName]
-				if !present {
-					slog.Debug("repository ignored", "repo", repo.FullName, "pattern", pattern)
-					WARNED[repo.FullName] = true
-				}
-			} else {
-				repo_idx[repo.ID] = repo
+			if !excluded {
+				repo_list = append(repo_list, repo)
+				continue
+			}
+			if !WARNED[repo.FullName] {
+				slog.Debug("repository ignored", "repo", repo.FullName, "pattern", pattern)
+				WARNED[repo.FullName] = true
 			}
 		}
 	}
-
-	// convert map to a list, then sort the list
-	struct_list := []GithubRepo{}
-	for _, repo := range repo_idx {
-		struct_list = append(struct_list, repo)
-	}
-
-	// todo: do we need this sort anymore?
-	slices.SortFunc(struct_list, func(a, b GithubRepo) int {
-		return strings.Compare(a.FullName, b.FullName)
-	})
-
-	return struct_list
+	return repo_list
 }
 
 // --- json i/o
@@ -2405,8 +2588,8 @@ func write_release_dot_json_failures(failure_list []ReleaseDotJsonFailure, outpu
 
 // read a list of Projects from the given JSON file at `path`.
 // not recommended. JSON output is used for diffing and may not contain all the data present in CSV output.
-func read_json(path string) ([]GithubRepo, error) {
-	var empty_response []GithubRepo
+func read_json(path string) ([]Project, error) {
+	var empty_response []Project
 	fh, err := os.Open(path)
 	if err != nil {
 		return empty_response, fmt.Errorf("failed to open JSON file for reading: %w", err)
@@ -2417,7 +2600,7 @@ func read_json(path string) ([]GithubRepo, error) {
 		return empty_response, fmt.Errorf("failed to read bytes in JSON file: %w", err)
 	}
 
-	project_list := []GithubRepo{}
+	project_list := []Project{}
 	err = json.Unmarshal(bytes, &project_list)
 	if err != nil {
 		return empty_response, fmt.Errorf("failed to parse JSON in file: %w", err)
@@ -2453,14 +2636,14 @@ func write_csv(project_list []Project, output_file string) {
 // read a list of `GithubRepo` structs from the given CSV file at `path`.
 // note: a row is a complete `Project` but we use a `GithubRepo` instead as all inputs *must* be parsed.
 // CSV structure follows original.
-func read_csv(path string) ([]GithubRepo, error) {
-	empty_response := []GithubRepo{}
+func read_csv(path string) ([]Project, error) {
+	empty_response := []Project{}
 	fh, err := os.Open(path)
 	if err != nil {
 		return empty_response, fmt.Errorf("failed to open input file: %w", err)
 	}
 	defer fh.Close()
-	repo_list := []GithubRepo{}
+	project_list := []Project{}
 	rdr := csv.NewReader(fh)
 
 	rdr.Read() // header
@@ -2470,10 +2653,10 @@ func read_csv(path string) ([]GithubRepo, error) {
 		return empty_response, fmt.Errorf("failed to read contents of input file: %w", err)
 	}
 	for _, row := range row_list {
-		repo_list = append(repo_list, repo_from_csv_row(row))
+		project_list = append(project_list, project_from_csv_row(row))
 	}
 
-	return repo_list, nil
+	return project_list, nil
 }
 
 // bootstrap
@@ -2679,21 +2862,21 @@ func read_flags(arg_list []string) Flags {
 }
 
 // reads each path in `input_file_list` as CSV or JSON, chosen by file
-// extension, and returns the repositories found in all of them.
+// extension, and returns the projects found in all of them.
 // `filter_fn` drops a repository when it returns `true`. a nil `filter_fn`
 // keeps everything.
 // an empty `input_file_list` is not an error.
-func read_input_file_list(input_file_list []string, filter_fn func(GithubRepo) bool) ([]GithubRepo, error) {
-	empty_response := []GithubRepo{}
+func read_input_file_list(input_file_list []string, filter_fn func(GithubRepo) bool) ([]Project, error) {
+	empty_response := []Project{}
 	if len(input_file_list) == 0 {
 		return empty_response, nil
 	}
 
 	slog.Info("reading addons from input file(s)", "path-list", input_file_list)
-	input_repo_list := []GithubRepo{}
+	input_repo_list := []Project{}
 	for _, input_file := range input_file_list {
 		ext := filepath.Ext(input_file)
-		var repo_list []GithubRepo
+		var repo_list []Project
 		var err error
 
 		switch ext {
@@ -2709,10 +2892,10 @@ func read_input_file_list(input_file_list []string, filter_fn func(GithubRepo) b
 		input_repo_list = append(input_repo_list, repo_list...)
 	}
 
-	filtered_input_repo_list := []GithubRepo{}
+	filtered_input_repo_list := []Project{}
 	if filter_fn != nil {
 		for _, repo := range input_repo_list {
-			if !filter_fn(repo) {
+			if !filter_fn(repo.GithubRepo) {
 				filtered_input_repo_list = append(filtered_input_repo_list, repo)
 			}
 		}
@@ -2726,32 +2909,33 @@ func read_input_file_list(input_file_list []string, filter_fn func(GithubRepo) b
 	return filtered_input_repo_list, nil
 }
 
-// removes repositories from `github_repo_list` that share an ID,
-// returning the remainder sorted by full name.
-// later entries override earlier ones, so search results override input file
-// entries and a second input file overrides the first.
+// removes duplicate repositories from `github_repo_list`, returning the
+// remainder sorted by full name.
+// entries sharing an ID are the same repository: later entries override
+// earlier ones, so search results override input file entries and a second
+// input file overrides the first.
+// entries sharing a full name but not an ID are a repository that was deleted
+// and created again: the highest ID is the current one, the others are stale.
 func unique_repo_list(github_repo_list []GithubRepo) []GithubRepo {
-	if len(github_repo_list) == 1 {
-		return github_repo_list
-	}
-
-	repo_idx := map[int]GithubRepo{}
+	id_idx := map[int]GithubRepo{}
 	for _, repo := range github_repo_list {
-		repo_idx[repo.ID] = repo
+		id_idx[repo.ID] = repo
 	}
 
-	unique_github_repo_list := []GithubRepo{}
-	for _, repo := range repo_idx {
-		unique_github_repo_list = append(unique_github_repo_list, repo)
+	// Github repository names are case-insensitive.
+	name_idx := map[string]GithubRepo{}
+	for _, repo := range id_idx {
+		key := strings.ToLower(repo.FullName)
+		existing, present := name_idx[key]
+		if !present || repo.ID > existing.ID {
+			name_idx[key] = repo
+		}
 	}
 
-	slog.Info("de-duplicated addons", "num", len(github_repo_list), "unique", len(unique_github_repo_list))
-
-	// todo: do we need this sort any more?
-	slices.SortFunc(unique_github_repo_list, func(a, b GithubRepo) int {
+	unique_github_repo_list := slices.SortedFunc(maps.Values(name_idx), func(a, b GithubRepo) int {
 		return strings.Compare(a.FullName, b.FullName)
 	})
-
+	slog.Info("de-duplicated addons", "num", len(github_repo_list), "unique", len(unique_github_repo_list))
 	return unique_github_repo_list
 }
 
@@ -2767,31 +2951,28 @@ func scrape() {
 		fatal()
 	}
 
-	var err error
-	var github_repo_list []GithubRepo
-
 	filter_fn := is_excluded_fn(REPO_BLACKLIST, STATE.Flags.ScrapeCommand.FilterPatternRegexp)
-	github_repo_list, err = read_input_file_list(STATE.Flags.ScrapeCommand.InputFileList, filter_fn)
+	input_project_list, err := read_input_file_list(STATE.Flags.ScrapeCommand.InputFileList, filter_fn)
 	if err != nil {
 		slog.Error("failed to read input file(s)", "error", err)
 		fatal()
 	}
+	github_repo_list := repo_list_of(input_project_list)
 
 	if !STATE.Flags.ScrapeCommand.SkipSearch {
 		slog.Info("searching for addons")
 		search_results := get_projects(STATE.Flags.ScrapeCommand.FilterPatternRegexp)
-		slog.Info("found addons", "num", len(search_results))
+		slog.Info("search results", "num", len(search_results))
 		github_repo_list = append(github_repo_list, search_results...)
 	}
 
 	github_repo_list = unique_repo_list(github_repo_list)
 
 	slog.Info("parsing addons")
-	project_list, failure_list := parse_repo_list(github_repo_list)
+	project_list, failure_list := parse_repo_list(github_repo_list, carried_project_idx(input_project_list))
 	slog.Info("addons parsed", "num", len(github_repo_list), "viable", len(project_list))
 
-	// a subdirectory of the cache directory, so cache commands do not treat it as a cache entry.
-	failure_report := filepath.Join(cache_dir(), "reports", fmt.Sprintf("release-json-failures-%s.jsonl", STATE.RunStart.Format("2006-01-02")))
+	failure_report := filepath.Join(report_dir(), fmt.Sprintf("release-json-failures-%s.jsonl", STATE.RunStart.Format("2006-01-02")))
 	err = write_release_dot_json_failures(failure_list, failure_report)
 	if err != nil {
 		slog.Error("failed to write release.json failure report", "output-file", failure_report, "error", err)
@@ -2868,12 +3049,12 @@ func dump_release_dot_json() {
 // find addons in input list of addons that share sources.
 // a 'source' is a project ID like x-wowi-id or x-curse-project-id.
 func find_duplicates() {
-	github_repo_list, err := read_input_file_list(STATE.Flags.FindDuplicatesCommand.InputFileList, nil)
+	input_project_list, err := read_input_file_list(STATE.Flags.FindDuplicatesCommand.InputFileList, nil)
 	if err != nil {
 		slog.Error("failed to read input files", "error", err)
 		fatal()
 	}
-	github_repo_list = unique_repo_list(github_repo_list)
+	github_repo_list := unique_repo_list(repo_list_of(input_project_list))
 
 	idx := map[string][]GithubRepo{}
 	for _, repo := range github_repo_list {
@@ -2903,7 +3084,7 @@ func find_duplicates() {
 		owner_idx := map[string]bool{} // {"foo": ..., "bar": ...}
 		for _, repo := range repo_list {
 			repo_name_list = append(repo_name_list, repo.FullName)
-			owner := strings.Split(repo.FullName, "/")[0] // ["foo/bar", "foo/baz"] => "foo"
+			owner, _, _ := strings.Cut(repo.FullName, "/") // ["foo/bar", "foo/baz"] => "foo"
 			owner_idx[owner] = true
 		}
 
@@ -3263,6 +3444,54 @@ func cache_prune() {
 
 // ---
 
+// records at this level and above are also written to the log file,
+// whatever `--log-level` is.
+var LOG_FILE_LEVEL = slog.LevelWarn
+
+// directory of the reports a run writes.
+// a subdirectory of the cache directory, so cache commands do not treat a
+// report as a cache entry.
+func report_dir() string {
+	return filepath.Join(cache_dir(), "reports")
+}
+
+// path of the log file for a run started at `run_start`.
+// there is one file per day and each run appends to it.
+func log_file_path(run_start time.Time) string {
+	return filepath.Join(report_dir(), fmt.Sprintf("log-%s.jsonl", run_start.Format(time.DateOnly)))
+}
+
+// opens the log file at `path` for appending, creating it and its directory.
+func open_log_file(path string) (*os.File, error) {
+	err := os.MkdirAll(filepath.Dir(path), 0755)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+}
+
+// returns a handler that writes records at `level` and above to `console`,
+// and records at `LOG_FILE_LEVEL` and above to `log_file` as JSON lines.
+// each line in `log_file` carries `run_start`, so runs that share a file can
+// be told apart. its times are in UTC, like `run_start` and the file name.
+// a nil `log_file` writes to `console` only.
+func log_handler(console io.Writer, level slog.Level, log_file io.Writer, run_start time.Time) slog.Handler {
+	console_handler := tint.NewHandler(console, &tint.Options{Level: level})
+	if log_file == nil {
+		return console_handler
+	}
+	utc_time := func(groups []string, attr slog.Attr) slog.Attr {
+		if attr.Value.Kind() == slog.KindTime {
+			attr.Value = slog.TimeValue(attr.Value.Time().UTC())
+		}
+		return attr
+	}
+	file_options := &slog.HandlerOptions{Level: LOG_FILE_LEVEL, ReplaceAttr: utc_time}
+	file_handler := slog.NewJSONHandler(log_file, file_options).
+		WithAttrs([]slog.Attr{slog.Time("run-start", run_start.UTC())})
+	return slog.NewMultiHandler(console_handler, file_handler)
+}
+
 // builds the global `State`, fixing the run start time that cache expiry is
 // measured against.
 // exits the program when the working directory or the schema cannot be read.
@@ -3298,7 +3527,19 @@ func init() {
 
 	STATE = init_state()
 	STATE.Flags = read_flags(os.Args)
-	slog.SetDefault(slog.New(tint.NewHandler(os.Stderr, &tint.Options{Level: STATE.Flags.LogLevel})))
+
+	// the log file is opened once and never closed: records are written
+	// unbuffered, so nothing is lost when the program exits.
+	var log_file io.Writer
+	log_path := log_file_path(STATE.RunStart)
+	fh, log_file_err := open_log_file(log_path)
+	if log_file_err == nil {
+		log_file = fh
+	}
+	slog.SetDefault(slog.New(log_handler(os.Stderr, STATE.Flags.LogLevel, log_file, STATE.RunStart)))
+	if log_file_err != nil {
+		slog.Warn("failed to open log file, warnings and errors are not being captured", "log-file", log_path, "error", log_file_err)
+	}
 
 	token, _ := os.LookupEnv("ADDONS_CATALOGUE_GITHUB_TOKEN")
 	STATE.GithubToken = token

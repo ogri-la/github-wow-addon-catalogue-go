@@ -190,8 +190,8 @@ func limit_pause(kind LimitKind, header http.Header, now time.Time, backoff_leve
 // budget `remaining` of `limit` until `reset`.
 // spreads the remaining budget evenly over the time left until `RESET_MARGIN`
 // after the reset, so the last request of a window is not refused for
-// arriving early. search resources
-// are always paced, `core` only once its budget falls below `CORE_RESERVE`.
+// arriving early. search resources are always paced, `core` only once its
+// budget falls below `CORE_RESERVE`.
 // an unknown budget (`limit` of zero) is not paced.
 func pace_interval(resource RateResource, remaining, limit int64, reset, now time.Time) time.Duration {
 	if resource == ResourceNone || limit <= 0 {

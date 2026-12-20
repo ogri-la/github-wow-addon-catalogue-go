@@ -103,12 +103,12 @@ Repository searches SHALL retrieve every result of a query, including queries wh
 
 ### Requirement: Slice probes cost no extra request
 
-A search slice's size SHALL be checked by fetching its first page at the full page size, not with a smaller probe request. When the slice is not split, that first page SHALL be reused as the slice's first page of results and SHALL NOT be fetched from GitHub a second time while the response cache is writable.
+A search slice's size SHALL be checked by fetching its first page at the full page size, not with a smaller probe request. When the slice is not split, that first page SHALL be used as the slice's first page of results and SHALL NOT be requested a second time.
 
 #### Scenario: Slice within the split threshold
 
-- **WHEN** a slice's first page reports a total at or below the split threshold and the response cache is writable
-- **THEN** GitHub receives exactly one request for that slice's first page
+- **WHEN** a slice's first page reports a total at or below the split threshold
+- **THEN** exactly one request is made for that slice's first page
 
 #### Scenario: Slice over the split threshold
 
@@ -119,3 +119,17 @@ A search slice's size SHALL be checked by fetching its first page at the full pa
 
 - **WHEN** a slice is probed
 - **THEN** the request uses the same page size as every other page of results
+
+### Requirement: Search pages are validated
+
+Every page of search results SHALL contain the `total_count` and `items` fields. A page without them SHALL stop the program, because a partial catalogue looks like addons have been removed. A page that GitHub marks with `incomplete_results` SHALL be logged at WARN, naming the query and page.
+
+#### Scenario: Malformed page
+
+- **WHEN** a search page has no `items` field
+- **THEN** an ERROR is logged and the program exits
+
+#### Scenario: Timed-out search
+
+- **WHEN** a search page has `incomplete_results` set to true
+- **THEN** a WARN is logged naming the query and page, and processing continues

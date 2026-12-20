@@ -1,10 +1,13 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -962,9 +965,8 @@ func Test_search_size_slice__fits_in_window(t *testing.T) {
 	actual := search_size_slice(stub_fetcher(t, corpus), "code", "foo", 0, SEARCH_MAX_FILE_SIZE)
 
 	assert.Equal(t, 250, count_items(t, actual))
-	// a probe, then three pages of 100. in use, the probe and the first page
-	// are the same url and the first page is answered from the response cache.
-	assert.Len(t, corpus.queries, 4)
+	// three pages of 100, the first doubling as the probe.
+	assert.Len(t, corpus.queries, 3)
 }
 
 func Test_search_size_slice__splits_over_threshold(t *testing.T) {
@@ -1026,13 +1028,12 @@ func Test_search_size_slice__unsplittable_saturated_slice(t *testing.T) {
 }
 
 func Test_search_size_slice__empty_slice(t *testing.T) {
-	// a zero `total_count` is not trusted on its own: the slice is confirmed
-	// empty by a page that returns no results.
+	// the probe is the first page, so an empty first page settles the slice.
 	corpus := &fake_corpus{num_results: 0, value_of: func(idx int) int { return idx }}
 	actual := search_size_slice(stub_fetcher(t, corpus), "code", "foo", 0, SEARCH_MAX_FILE_SIZE)
 
 	assert.Empty(t, actual)
-	assert.Len(t, corpus.queries, 2, "one probe, then one page to confirm the slice really is empty")
+	assert.Len(t, corpus.queries, 1, "the probe is the only request")
 }
 
 func Test_search_size_slice__understated_empty_slice(t *testing.T) {
@@ -1055,22 +1056,22 @@ func Test_search_size_slice__understated_empty_slice(t *testing.T) {
 	assert.Equal(t, given, count_items(t, actual), "a zero total must not skip fetching the slice")
 }
 
-func Test_search_size_slice__probe_is_a_full_page(t *testing.T) {
-	// a probe costs a full request whatever its size, so it fetches the same
-	// url as the slice's first page and the response cache serves that page.
-	corpus := &fake_corpus{num_results: 250, value_of: func(idx int) int { return idx }}
+func Test_search_size_slice__no_page_requested_twice(t *testing.T) {
+	// the probe is the slice's first page, so no url is requested twice,
+	// whether or not the slice is split.
+	corpus := &fake_corpus{num_results: 2014, value_of: func(idx int) int { return idx }}
 	fetch := stub_fetcher(t, corpus)
-	actual := []string{}
+	actual := map[string]int{}
 	recording_fetch := func(endpoint, search_query string, page, per_page int) (string, error) {
-		actual = append(actual, search_url(endpoint, search_query, page, per_page))
+		actual[search_url(endpoint, search_query, page, per_page)]++
 		return fetch(endpoint, search_query, page, per_page)
 	}
 
 	search_size_slice(recording_fetch, "code", "foo", 0, SEARCH_MAX_FILE_SIZE)
 
-	require.Len(t, actual, 4)
-	assert.Equal(t, actual[0], actual[1], "the probe and the first page should share a url")
-	for _, u := range actual {
+	require.NotEmpty(t, actual)
+	for u, n := range actual {
+		assert.Equal(t, 1, n, "%s requested more than once", u)
 		assert.Contains(t, u, fmt.Sprintf("per_page=%d", SEARCH_PER_PAGE))
 	}
 }
@@ -1091,36 +1092,26 @@ func Test_search_size_slice__slices_are_disjoint(t *testing.T) {
 	assert.Len(t, seen, 2014)
 }
 
-func Test_more_pages(t *testing.T) {
-	// (page, total) => expected remaining pages, 100 per page.
-	// a partial final page still needs fetching.
-	cases := []struct {
-		page, total, expected int
-	}{
-		{1, 50, 0},   // single partial page
-		{1, 100, 0},  // single exact page
-		{1, 250, 2},  // pages 2 and 3, the last one partial
-		{2, 250, 1},  // page 3, partial
-		{3, 250, 0},  // nothing left
-		{1, 743, 7},  // pages 2-8, the last one partial
-		{7, 743, 1},  // page 8, partial
-		{8, 743, 0},  // nothing left
-		{1, 1000, 9}, // exact multiple, no partial page
-		{10, 1000, 0},
-		{10, 2014, 11}, // beyond the window: caller decides what to do
-	}
-	for _, c := range cases {
-		jsonstr := fmt.Sprintf(`{"total_count":%d}`, c.total)
-		actual, total, err := more_pages(c.page, 100, jsonstr)
-		require.NoError(t, err)
-		assert.Equal(t, c.total, total)
-		assert.Equal(t, c.expected, actual, "page %d of %d results", c.page, c.total)
-	}
+func Test_parse_search_page(t *testing.T) {
+	given := `{"total_count":743,"incomplete_results":true,"items":[{"id":1},{"id":2}]}`
+	expected := search_page{body: given, total_count: 743, num_items: 2, incomplete: true}
+	actual, err := parse_search_page(given)
+	require.NoError(t, err)
+	assert.Equal(t, expected, actual)
 }
 
-func Test_more_pages__missing_total_count(t *testing.T) {
-	_, _, err := more_pages(1, 100, `{"items":[]}`)
-	assert.Error(t, err)
+func Test_parse_search_page__not_a_page(t *testing.T) {
+	cases := []string{
+		`{"items":[]}`,                    // no total
+		`{"total_count":0}`,               // no items
+		`{"total_count":0,"items":{}}`,    // items not a list
+		`{"message":"Validation Failed"}`, // an error body
+		``,
+	}
+	for _, given := range cases {
+		_, err := parse_search_page(given)
+		assert.Error(t, err, "%q", given)
+	}
 }
 
 func Test_search_url(t *testing.T) {
@@ -1135,23 +1126,6 @@ func Test_search_url(t *testing.T) {
 	assert.Contains(t, actual, "per_page=100")
 	assert.Contains(t, actual, "page=1")
 	assert.Contains(t, actual, "/search/code?")
-}
-
-func Test_ceil_div(t *testing.T) {
-	cases := []struct {
-		a, b, expected int
-	}{
-		{0, 100, 0},
-		{1, 100, 1},
-		{99, 100, 1},
-		{100, 100, 1},
-		{101, 100, 2},
-		{443, 100, 5},
-		{-1, 100, 0}, // already past the end
-	}
-	for _, c := range cases {
-		assert.Equal(t, c.expected, ceil_div(c.a, c.b), "ceil_div(%d, %d)", c.a, c.b)
-	}
 }
 
 func Test_search_size_slice__paginates_past_understated_total(t *testing.T) {
@@ -1176,6 +1150,57 @@ func Test_search_size_slice__paginates_past_understated_total(t *testing.T) {
 
 	actual := search_size_slice(understating_fetch, "code", "foo", 0, SEARCH_MAX_FILE_SIZE)
 	assert.Equal(t, given, count_items(t, actual), "every served result should be fetched, not just the reported total")
+}
+
+func Fuzz_search_size_slice(f *testing.F) {
+	// every result is retrieved exactly once, however results are spread
+	// across file sizes, so long as no single size holds more results than
+	// Github will serve.
+	f.Add(uint16(2014), uint32(1))    // consecutive sizes
+	f.Add(uint16(3000), uint32(7919)) // scattered sizes
+	f.Add(uint16(2500), uint32(2))    // 2500 results over 1250 sizes
+	f.Fuzz(func(t *testing.T, num_results uint16, stride uint32) {
+		given := int(num_results % 4000)
+		value_of := func(idx int) int {
+			return int(uint64(idx) * uint64(stride) % uint64(SEARCH_MAX_FILE_SIZE+1))
+		}
+		per_size := map[int]int{}
+		for idx := range given {
+			per_size[value_of(idx)]++
+			if per_size[value_of(idx)] > SEARCH_RESULT_WINDOW {
+				t.Skip("a single size holds more results than the window, see Test_search_size_slice__unsplittable_saturated_slice")
+			}
+		}
+
+		corpus := &fake_corpus{num_results: given, value_of: value_of}
+		results := search_size_slice(stub_fetcher(t, corpus), "code", "foo", 0, SEARCH_MAX_FILE_SIZE)
+
+		actual := map[string]int{}
+		for _, blob := range results {
+			for _, item := range gjson.Get(blob, "items").Array() {
+				actual[item.Get("id").String()]++
+			}
+		}
+		assert.Len(t, actual, given, "every result should be retrieved")
+		for id, n := range actual {
+			assert.Equal(t, 1, n, "result %s retrieved more than once", id)
+		}
+	})
+}
+
+func Test_search_results_to_struct_list(t *testing.T) {
+	// 'code' results nest the repository, 'repository' results are the repository.
+	given := []string{
+		`{"total_count":1,"items":[{"name":"release.yml","repository":{"id":1,"name":"Foo","full_name":"bar/Foo"}}]}`,
+		`{"total_count":1,"items":[{"id":2,"name":"Baz","full_name":"bar/Baz"}]}`,
+		`{"total_count":0,"items":[]}`,
+	}
+	expected := []GithubRepo{
+		{ID: 1, Name: "Foo", FullName: "bar/Foo"},
+		{ID: 2, Name: "Baz", FullName: "bar/Baz"},
+	}
+	actual := search_results_to_struct_list(given)
+	assert.Equal(t, expected, actual)
 }
 
 // --- repository search date slicing
@@ -1444,4 +1469,462 @@ func Test_FileCachingRequest__stale_entry_without_etag_is_refetched(t *testing.T
 
 	assert.Equal(t, "body", body)
 	assert.Equal(t, int64(2), STATE.Cache.Fetched.Load())
+}
+
+// --- logging
+
+// decodes each JSON line of `log_file` into a map.
+func log_lines(t *testing.T, log_file string) []map[string]any {
+	t.Helper()
+	lines := []map[string]any{}
+	for _, line := range strings.Split(strings.TrimSpace(log_file), "\n") {
+		if line == "" {
+			continue
+		}
+		var record map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &record), "%q", line)
+		lines = append(lines, record)
+	}
+	return lines
+}
+
+func Test_log_handler(t *testing.T) {
+	// the console honours the given level, the log file captures warnings and
+	// errors only, each tagged with the run that wrote it.
+	var console, log_file bytes.Buffer
+	run_start := time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)
+	logger := slog.New(log_handler(&console, slog.LevelInfo, &log_file, run_start))
+
+	logger.Debug("given-debug")
+	logger.Info("given-info")
+	logger.Warn("given-warn", "query", "foo")
+	logger.Error("given-error")
+
+	actual_console := console.String()
+	assert.NotContains(t, actual_console, "given-debug")
+	assert.Contains(t, actual_console, "given-info")
+	assert.Contains(t, actual_console, "given-warn")
+	assert.Contains(t, actual_console, "given-error")
+
+	actual := log_lines(t, log_file.String())
+	require.Len(t, actual, 2)
+	assert.Equal(t, "given-warn", actual[0]["msg"])
+	assert.Equal(t, "WARN", actual[0]["level"])
+	assert.Equal(t, "foo", actual[0]["query"])
+	assert.Equal(t, "given-error", actual[1]["msg"])
+	for _, record := range actual {
+		assert.Equal(t, "2026-12-14T09:30:00Z", record["run-start"])
+		assert.True(t, strings.HasSuffix(record["time"].(string), "Z"), "%q should be in UTC", record["time"])
+	}
+}
+
+func Test_log_handler__file_ignores_console_level(t *testing.T) {
+	// `--log-level error` quietens the console, not the log file.
+	var console, log_file bytes.Buffer
+	logger := slog.New(log_handler(&console, slog.LevelError, &log_file, time.Now()))
+
+	logger.Warn("given-warn")
+
+	assert.NotContains(t, console.String(), "given-warn")
+	assert.Len(t, log_lines(t, log_file.String()), 1)
+}
+
+func Test_log_handler__no_log_file(t *testing.T) {
+	var console bytes.Buffer
+	logger := slog.New(log_handler(&console, slog.LevelInfo, nil, time.Now()))
+
+	require.NotPanics(t, func() { logger.Warn("given-warn") })
+	assert.Contains(t, console.String(), "given-warn")
+}
+
+func Test_log_file_path(t *testing.T) {
+	given := time.Date(2026, 12, 14, 23, 59, 0, 0, time.UTC)
+	original_state := STATE
+	STATE = &State{CWD: "/tmp"}
+	t.Cleanup(func() { STATE = original_state })
+
+	expected := "/tmp/output/reports/log-2026-12-14.jsonl"
+	actual := log_file_path(given)
+	assert.Equal(t, expected, actual)
+}
+
+// --- zip sizes
+
+func Test_zip_size_map(t *testing.T) {
+	given := []flavored_zip{
+		{flavor_list: []Flavor{MainlineFlavor}, size: 300, nolib: true},
+		{flavor_list: []Flavor{MainlineFlavor, VanillaFlavor}, size: 500},
+		{flavor_list: []Flavor{VanillaFlavor, ForeverFlavor}, size: 400},
+		{flavor_list: []Flavor{ForeverFlavor}, size: 100, nolib: true},
+	}
+	expected := map[Flavor]int{
+		MainlineFlavor: 500, // bundled libraries win over an earlier 'nolib' zip
+		VanillaFlavor:  500, // the earliest zip wins
+		ForeverFlavor:  400, // a 'nolib' zip never replaces a zip with libraries
+	}
+	actual := zip_size_map(given)
+	assert.Equal(t, expected, actual)
+}
+
+func Test_zip_size_map__aliases(t *testing.T) {
+	// `release.json` may name a flavor by an alias. sizes are keyed by the
+	// canonical flavor, matching the flavor list.
+	given := []flavored_zip{
+		{flavor_list: []Flavor{"classic", "bcc"}, size: 500},
+		{flavor_list: []Flavor{VanillaFlavor}, size: 400},
+	}
+	expected := map[Flavor]int{VanillaFlavor: 500, TBCFlavor: 500}
+	assert.Equal(t, expected, zip_size_map(given))
+	assert.Equal(t, unique_sorted_flavor_list(given[0].flavor_list), []Flavor{VanillaFlavor, TBCFlavor})
+}
+
+func Test_zip_size_map__nolib_only(t *testing.T) {
+	// a flavor served only by a 'nolib' zip still has a size.
+	given := []flavored_zip{{flavor_list: []Flavor{VanillaFlavor}, size: 300, nolib: true}}
+	expected := map[Flavor]int{VanillaFlavor: 300}
+	assert.Equal(t, expected, zip_size_map(given))
+}
+
+func Test_zip_size_map__empty(t *testing.T) {
+	// no zips, or zips without flavors, have no sizes.
+	given := []flavored_zip{{flavor_list: []Flavor{}, size: 300}}
+	assert.Empty(t, zip_size_map(nil))
+	assert.Empty(t, zip_size_map(given))
+}
+
+func Test_project__zip_size_map_json_only(t *testing.T) {
+	// zip sizes appear in JSON output and not in CSV output.
+	given := Project{
+		GithubRepo: GithubRepo{ID: 1, Name: "Foo", FullName: "bar/Foo"},
+		ZipSizeMap: map[Flavor]int{MainlineFlavor: 1234},
+	}
+
+	actual_json, err := json.Marshal(given)
+	require.NoError(t, err)
+	assert.Contains(t, string(actual_json), `"zip-size-map":{"mainline":1234}`)
+
+	assert.NotContains(t, project_to_csv_row(given), "1234")
+	assert.NotContains(t, ProjectCSVHeader(), "zip-size-map")
+}
+
+func Test_project__no_zip_size_map(t *testing.T) {
+	// a project without zip sizes omits the field rather than writing null.
+	given := Project{GithubRepo: GithubRepo{ID: 1, Name: "Foo", FullName: "bar/Foo"}}
+	actual, err := json.Marshal(given)
+	require.NoError(t, err)
+	assert.NotContains(t, string(actual), "zip-size-map")
+}
+
+// --- retries
+
+func Test_github_download_with_retries_and_backoff__permanent_refusals(t *testing.T) {
+	// a missing or legally withheld repository answers the same on every
+	// attempt, so it is requested once.
+	for _, given := range []int{http.StatusNotFound, http.StatusUnavailableForLegalReasons} {
+		requests := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			w.WriteHeader(given)
+		}))
+		client := with_test_cache(t)
+		STATE.Client = client
+
+		_, err := github_download_with_retries_and_backoff(ts.URL + "/repos/foo/bar/releases")
+		ts.Close()
+
+		assert.ErrorIs(t, err, ErrNotFound, "status %d", given)
+		assert.Equal(t, 1, requests, "status %d", given)
+	}
+}
+
+// --- duplicates
+
+func Test_unique_repo_list(t *testing.T) {
+	given := []GithubRepo{
+		{ID: 1, FullName: "foo/Bar", Description: "input file"},
+		{ID: 2, FullName: "foo/Baz"},
+		{ID: 1, FullName: "foo/Bar", Description: "search result"}, // same repository, later wins
+		{ID: 5, FullName: "foo/qux"},                               // name taken by a newer repository
+		{ID: 3, FullName: "Foo/Qux"},                               // stale, names are case-insensitive
+		{ID: 4, FullName: "foo/Renamed"},
+		{ID: 4, FullName: "foo/Renamed-Again"}, // renamed, later wins
+	}
+	expected := []GithubRepo{
+		{ID: 1, FullName: "foo/Bar", Description: "search result"},
+		{ID: 2, FullName: "foo/Baz"},
+		{ID: 4, FullName: "foo/Renamed-Again"},
+		{ID: 5, FullName: "foo/qux"},
+	}
+	actual := unique_repo_list(given)
+	assert.Equal(t, expected, actual)
+}
+
+func Test_unique_repo_list__order_independent(t *testing.T) {
+	// a stale ID is dropped whichever input it arrives in.
+	stale := GithubRepo{ID: 836456437, FullName: "Dreamlogic22/PetLeash"}
+	current := GithubRepo{ID: 1166859164, FullName: "Dreamlogic22/PetLeash"}
+	expected := []GithubRepo{current}
+	assert.Equal(t, expected, unique_repo_list([]GithubRepo{stale, current}))
+	assert.Equal(t, expected, unique_repo_list([]GithubRepo{current, stale}))
+}
+
+func Test_project_ids_from_toc_files__deterministic(t *testing.T) {
+	// several .toc files give conflicting IDs. the shortest .toc filename is
+	// the main addon, whatever order the zip's entries are read in.
+	given := map[string][]byte{
+		"GatherMate/GatherMate_Data.toc": []byte("## Interface: 110107\n## X-Curse-Project-ID: gathermate_data\n"),
+		"GatherMate/GatherMate.toc":      []byte("## Interface: 110107\n## X-Curse-Project-ID: gathermate\n## X-Wago-ID: abc\n"),
+		"GatherMate/GatherMate_Ore.toc":  []byte("## Interface: 110107\n## X-Curse-Project-ID: gathermate_ore\n## X-Wago-ID: xyz\n"),
+	}
+	expected := map[string]string{"x-curse-project-id": "gathermate", "x-wago-id": "abc"}
+	for range 50 {
+		actual, err := project_ids_from_toc_files("https://example.org/GatherMate-1.0.zip", given)
+		require.NoError(t, err)
+		require.Equal(t, expected, actual)
+	}
+}
+
+// --- game flavors from .toc files
+
+func Test_game_flavors_from_toc_files(t *testing.T) {
+	given := map[string][]byte{
+		"Foo/Foo_Vanilla.toc": []byte("## Interface: 11507\n"),         // flavor from the filename
+		"Foo/Foo.toc":         []byte("## Interface: 110107, 50500\n"), // flavors from the contents
+	}
+	expected := []Flavor{MainlineFlavor, MistsFlavor, VanillaFlavor}
+	actual, err := game_flavors_from_toc_files("https://example.org/Foo.zip", given)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, expected, actual)
+}
+
+func Test_game_flavors_from_toc_files__zero_interface(t *testing.T) {
+	// Questie's `Questie.toc` is a fallback for unsupported clients with an
+	// interface version of zero. it supports no flavor and is not invalid.
+	given := map[string][]byte{
+		"Questie/Questie.toc":       []byte("## Interface: 00000\n## Title: Questie game client not supported\n"),
+		"Questie/Questie_Mists.toc": []byte("## Interface: 50500\n"),
+	}
+	expected := []Flavor{MistsFlavor}
+	actual, err := game_flavors_from_toc_files("https://example.org/Questie.zip", given)
+	require.NoError(t, err)
+	assert.Equal(t, expected, actual)
+
+	// a zero interface alone supports nothing.
+	actual, err = game_flavors_from_toc_files("https://example.org/Foo.zip", map[string][]byte{"Foo/Foo.toc": []byte("## Interface: 0\n")})
+	require.NoError(t, err)
+	assert.Empty(t, actual)
+}
+
+func Test_game_flavors_from_toc_files__no_toc_files(t *testing.T) {
+	actual, err := game_flavors_from_toc_files("https://example.org/App.zip", map[string][]byte{})
+	require.NoError(t, err)
+	assert.Empty(t, actual)
+}
+
+func Test_game_flavors_from_toc_files__invalid(t *testing.T) {
+	// a missing or invalid interface version is bad data the addon's author
+	// must fix. values observed in the wild:
+	cases := []string{
+		"## Title: Gladdy\n",                 // no interface
+		"## Interface: 113\n",                // out of range
+		"## Interface: 50500 50501\n",        // not comma separated
+		"## Interface: 110107 50500 11507\n", // not comma separated
+		"## Interface: 110107, banana, 11507\n",
+	}
+	for _, contents := range cases {
+		given := map[string][]byte{
+			"Foo/Foo_Mainline.toc": []byte("## Interface: 110107\n"),
+			"Foo/Foo.toc":          []byte(contents),
+		}
+		actual, err := game_flavors_from_toc_files("https://example.org/Foo.zip", given)
+		assert.ErrorIs(t, err, ErrInvalidTocFile, "%q", contents)
+		assert.Empty(t, actual, "%q", contents)
+	}
+}
+
+// --- zip downloads
+
+// returns the bytes of a zip file holding `file_map`.
+func make_zip(t *testing.T, file_map map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := zip.NewWriter(&buf)
+	for name, contents := range file_map {
+		fh, err := writer.Create(name)
+		require.NoError(t, err)
+		_, err = fh.Write([]byte(contents))
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	return buf.Bytes()
+}
+
+func Test_download_zip__retries_refused_range_requests(t *testing.T) {
+	// the asset host refuses range requests now and then. a refusal must not
+	// fail the whole zip, and no range response may enter the response cache.
+	given := make_zip(t, map[string]string{
+		"Foo/Foo.toc": "## Interface: 110107\n",
+		"Foo/Foo.lua": "print('foo')\n",
+		"Bar/Bar.toc": "## Interface: 11507\n",
+	})
+	requests := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if requests%2 == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		http.ServeContent(w, r, "Foo.zip", time.Time{}, bytes.NewReader(given))
+	}))
+	defer ts.Close()
+	with_test_cache(t)
+
+	expected := map[string][]byte{
+		"Foo/Foo.toc": []byte("## Interface: 110107\n"),
+		"Bar/Bar.toc": []byte("## Interface: 11507\n"),
+	}
+	actual, err := download_zip(ts.URL+"/Foo.zip", nil, is_toc_file)
+	require.NoError(t, err)
+	assert.Equal(t, expected, actual)
+	assert.Greater(t, requests, 2, "expected range requests to be refused and retried")
+
+	cache_entry_list, err := os.ReadDir(cache_dir())
+	require.NoError(t, err)
+	for _, entry := range cache_entry_list {
+		assert.True(t, strings.HasSuffix(entry.Name(), "-zip"), "%s is not a zip cache entry", entry.Name())
+	}
+}
+
+func Test_download_zip__gives_up(t *testing.T) {
+	// a host that never stops refusing fails the zip after `RETRY_ATTEMPTS`.
+	original_pause := RETRY_PAUSE
+	RETRY_PAUSE = time.Millisecond
+	t.Cleanup(func() { RETRY_PAUSE = original_pause })
+
+	requests := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer ts.Close()
+	with_test_cache(t)
+
+	_, err := download_zip(ts.URL+"/Foo.zip", nil, is_toc_file)
+	assert.Error(t, err)
+	assert.Equal(t, RETRY_ATTEMPTS, requests)
+}
+
+// --- carrying previous entries forward
+
+func Test_project_from_csv_row(t *testing.T) {
+	// a row written by `project_to_csv_row` reads back as the same project.
+	last_seen := time.Date(2026, 12, 12, 13, 48, 3, 0, time.UTC)
+	expected := Project{
+		GithubRepo: GithubRepo{
+			ID: 31859273, Name: "Questie", FullName: "Questie/Questie",
+			URL: "https://github.com/Questie/Questie", Description: "Questie: The WoW Classic quest helper",
+			ProjectIDMap: map[string]string{"x-curse-project-id": "334372", "x-wago-id": "abc"},
+		},
+		UpdatedDate:    time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC),
+		FlavorList:     []Flavor{VanillaFlavor, TBCFlavor},
+		HasReleaseJSON: true,
+		LastSeenDate:   &last_seen,
+		Downloads:      1234,
+		ReleaseCount:   56,
+	}
+	actual := project_from_csv_row(project_to_csv_row(expected))
+	assert.Equal(t, expected, actual)
+}
+
+func Test_project_from_csv_row__other_catalogue(t *testing.T) {
+	// layday's catalogue has no download columns and names flavors by alias.
+	given := []string{"31859273", "Questie", "Questie/Questie", "https://github.com/Questie/Questie", "", "2026-12-10T14:00:00+00:00", "classic,bcc", "334372", "", "", "True", "2026-12-12T13:48:03.347987+00:00"}
+	actual := project_from_csv_row(given)
+	assert.Equal(t, []Flavor{VanillaFlavor, TBCFlavor}, actual.FlavorList)
+	assert.Equal(t, time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC), actual.UpdatedDate.UTC())
+	require.NotNil(t, actual.LastSeenDate)
+	assert.True(t, actual.HasReleaseJSON)
+	assert.Equal(t, 0, actual.Downloads)
+	assert.Equal(t, map[string]string{"x-curse-project-id": "334372"}, actual.ProjectIDMap)
+}
+
+func Test_carried_project_idx(t *testing.T) {
+	older := time.Date(2026, 9, 18, 0, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	updated := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ours := Project{GithubRepo: GithubRepo{ID: 1, Description: "ours"}, FlavorList: []Flavor{MainlineFlavor}, UpdatedDate: updated, LastSeenDate: &newer}
+	theirs := Project{GithubRepo: GithubRepo{ID: 1, Description: "theirs"}, FlavorList: []Flavor{MainlineFlavor}, UpdatedDate: updated, LastSeenDate: &older}
+	given := []Project{
+		ours,
+		theirs, // later, but seen less recently
+		{GithubRepo: GithubRepo{ID: 2}, FlavorList: []Flavor{}, UpdatedDate: updated},               // no flavors
+		{GithubRepo: GithubRepo{ID: 3}, FlavorList: []Flavor{MainlineFlavor}},                       // no updated date
+		{GithubRepo: GithubRepo{ID: 4}, FlavorList: []Flavor{MainlineFlavor}, UpdatedDate: updated}, // never seen, still usable
+	}
+	actual := carried_project_idx(given)
+	assert.Len(t, actual, 2)
+	assert.Equal(t, "ours", actual[1].Description)
+	assert.Contains(t, actual, 4)
+}
+
+func Test_parse_repo_list__carries_previous_entry(t *testing.T) {
+	// a listing that keeps failing is this program's problem, not the
+	// addon's: the previous entry is kept. a repository that is gone is not.
+	original_pause, original_api_url := RETRY_PAUSE, API_URL
+	RETRY_PAUSE = time.Millisecond
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/gone/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer ts.Close()
+	API_URL = ts.URL
+	t.Cleanup(func() { RETRY_PAUSE, API_URL = original_pause, original_api_url })
+	STATE.Client = with_test_cache(t)
+
+	last_seen := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	previous := Project{
+		GithubRepo:   GithubRepo{ID: 1, Name: "Questie", FullName: "Questie/Questie", ProjectIDMap: map[string]string{"x-curse-project-id": "334372"}},
+		UpdatedDate:  time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+		FlavorList:   []Flavor{VanillaFlavor},
+		LastSeenDate: &last_seen,
+	}
+	gone := Project{GithubRepo: GithubRepo{ID: 2, FullName: "gone/Addon"}, UpdatedDate: previous.UpdatedDate, FlavorList: []Flavor{MainlineFlavor}}
+	given := []GithubRepo{
+		{ID: 1, Name: "Questie", FullName: "Questie/Questie", Description: "from search"},
+		gone.GithubRepo,
+	}
+
+	actual, _ := parse_repo_list(given, carried_project_idx([]Project{previous, gone}))
+
+	require.Len(t, actual, 1)
+	assert.Equal(t, "Questie/Questie", actual[0].FullName)
+	assert.Equal(t, "from search", actual[0].Description, "the current repository details are kept")
+	assert.Equal(t, previous.ProjectIDMap, actual[0].ProjectIDMap, "the previous project IDs are kept")
+	assert.Equal(t, previous.FlavorList, actual[0].FlavorList)
+	assert.Equal(t, &last_seen, actual[0].LastSeenDate, "a carried entry was not seen this run")
+}
+
+func Test_download_zip__reads_the_start_of_large_files(t *testing.T) {
+	// only the metadata at the top of a .toc file is needed.
+	original_max := ZIP_ENTRY_MAX_BYTES
+	ZIP_ENTRY_MAX_BYTES = 32
+	t.Cleanup(func() { ZIP_ENTRY_MAX_BYTES = original_max })
+
+	given := make_zip(t, map[string]string{
+		"QuestieDB/QuestieDB.toc": "## Interface: 50500\n## X-Wago-ID: abc\n" + strings.Repeat("-- data\n", 1000),
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "QuestieDB.zip", time.Time{}, bytes.NewReader(given))
+	}))
+	defer ts.Close()
+	with_test_cache(t)
+
+	expected := map[string][]byte{"QuestieDB/QuestieDB.toc": []byte("## Interface: 50500\n## X-Wago-ID")}
+	actual, err := download_zip(ts.URL+"/QuestieDB.zip", nil, is_toc_file)
+	require.NoError(t, err)
+	assert.Equal(t, expected, actual)
 }

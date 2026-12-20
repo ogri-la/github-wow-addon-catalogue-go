@@ -7,21 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Warnings and errors are also written to `./output/reports/log-YYYY-MM-DD.jsonl`, whatever `--log-level` is
+- JSON output includes `zip-size-map`, the size in bytes of the zip serving each flavor
+
 ### Changed
 
 - Github's rate limits are now tracked per resource, a refusal pausing every request to that resource together
   - secondary rate limits honour `Retry-After`, otherwise backing off exponentially from 60 seconds
   - requests are spaced to the remaining budget rather than spending it in a burst
 - Concurrent requests to Github are limited to 10, down from 50, and now include `.zip` downloads
-- Search slices are probed with a full page of results, served again from the cache, saving a request per slice
+- Search slices are probed with their first page of results, saving a request per slice
+- Searches Github stops early are logged as a warning, as results may be missing
 - API requests carry Github's recommended `Accept` and `X-GitHub-Api-Version` headers
 - Requests refused by Github are attempted 6 times, up from 5
+- An invalid `release.json` is reported and ignored, and the addon's `.zip` assets are inspected instead, where previously the addon was excluded
+- Addons with no game flavors, or with a `.toc` file whose interface version is missing or invalid, are excluded. An interface version of zero supports no flavor and is valid
+- Only the first 64 KiB of each `.toc` file in a zip is read
+- Repositories sharing a name but not an ID are de-duplicated, keeping the highest ID
+- An addon that fails to parse because a request or download failed keeps its entry from the input files, where previously it was dropped
 
 ### Fixed
 
 - Scraping no longer aborts when code searches hit Github's secondary rate limit
 - Exhausting the hourly API budget now waits for the reset, rather than skipping repositories after five minutes
 - Refused requests log the response body and rate-limit headers Github sent, previously discarded
+- Repositories Github withholds for legal reasons (`451`) are requested once, not 6 times
+- Project IDs no longer vary between runs when an addon's `.toc` files disagree
+- Zip downloads retry requests refused with `429` or a server error, and no longer store partial responses in the response cache
 
 ## [2.0.0] - 2026-09-27
 

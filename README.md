@@ -28,6 +28,13 @@ All functionality sits behind a subcommand:
 Global flags are `--help`, `--version` and `--log-level` (one of `debug`,
 `info`, `warn`, `error`, defaulting to `info`).
 
+Warnings and errors are also appended as JSON lines to
+`./output/reports/log-YYYY-MM-DD.jsonl`, whatever `--log-level` is. The date and
+times are in UTC, and each line carries the `run-start` of the run that wrote
+it:
+
+    $ jq -r '[.level, .msg] | @tsv' output/reports/log-*.jsonl | sort | uniq -c | sort -rn
+
 ### `scrape`
 
 The catalogue is written to `stdout` and logging to `stderr`:
@@ -43,6 +50,10 @@ To build upon the results of a previous run. `--in` may also be given more than
 once and its results are merged with the search results:
 
     $ ./github-wow-addon-catalogue scrape --in old.csv --out new.csv
+
+An addon that fails to parse because a request or download failed keeps its
+entry from the input files, with its `last_seen` date unchanged. An addon whose
+own data excludes it, or whose repository is gone, is dropped.
 
 To use the input files only and not search Github at all:
 
@@ -127,9 +138,15 @@ The `flavor-list` values are `mainline`, `vanilla`, `forever`, `tbc`, `wrath`,
 `url`, `description`, `last_updated`, `flavors`, `curse_id`, `wago_id`,
 `wowi_id`, `has_release_json`, `last_seen`, `downloads` and `release_count`.
 
+JSON output also carries `zip-size-map`, the size in bytes of the zip serving
+each flavor of the latest release, such as `{"mainline": 316433, "vanilla": 316433}`.
+A zip that bundles its libraries is preferred over a `nolib` zip. An addon whose
+zip sizes are unknown has no `zip-size-map`.
+
 An addon whose `release.json` cannot be parsed or fails validation against the
-[specification](https://github.com/ogri-la/release.json-specification) is
-excluded from the catalogue. Each exclusion is written as a JSON line to
+[specification](https://github.com/ogri-la/release.json-specification) has its
+`release.json` ignored, and its `.zip` assets are inspected instead, as for an
+addon without one. Each failure is written as a JSON line to
 `./output/reports/release-json-failures-YYYY-MM-DD.jsonl`, with the failing
 schema keyword and offending value, to measure the use of values the
 specification does not support. An unexpected or missing property is reported
